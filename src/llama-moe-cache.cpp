@@ -1187,6 +1187,12 @@ struct moe_cache_pins {
         return t;
     }
 
+    static size_t total_pinned_bytes() {
+        table_t & t = table();
+        std::lock_guard<std::mutex> lock(t.mutex);
+        return t.total_bytes;
+    }
+
     std::vector<std::pair<ggml_backend_reg_t, void *>> handles;
     std::unordered_set<const void *> ptrs;
 
@@ -1269,13 +1275,34 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+        const size_t partial_total   = llama_model::partial_pin_total_bytes();
+        const size_t partial_reserve = model.partial_pin_reserve_bytes();
+        const bool   partial_active  = model.partial_pin_active() || partial_total > 0;
+        if (model.partial_pin_layer_capped()) {
+            LLAMA_LOG_INFO("%s: skipping in-place mmap pinning while LLAMA_MOE_PIN_LAYERS is active (%.2f MiB already pinned in host buffers)\n",
+                __func__, partial_total / (1024.0 * 1024.0));
+            return 0;
+        }
+
+        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free (or LLAMA_MOE_PIN_RESERVE_MIB when larger)
         // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
-        size_t ram_free;
-        size_t ram_total;
+        size_t ram_free = 0;
+        size_t ram_total = 0;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-        const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        const size_t margin = partial_active
+            ? std::max<size_t>(4ull*1024*1024*1024, partial_reserve)
+            : 4ull*1024*1024*1024;
+        if (partial_active) {
+            // On Linux, ggml_backend_dev_memory(CPU) sets ram_free = ram_total and ignores MemAvailable/cgroup limits
+            // and already-allocated CUDA_Host partial-pin buffers; query real available RAM instead.
+            const size_t mem_avail = llama_moe_cache_mem_available();
+            if (mem_avail == 0) {
+                LLAMA_LOG_WARN("%s: unable to read available memory while partial pinning is active; skipping in-place mmap pinning\n", __func__);
+                return 0;
+            }
+            ram_free = mem_avail;
+        }
+        size_t budget = ram_total/2 > margin ? ram_total/2 - margin : 0;
 #ifdef _WIN32
         size_t n_dev = 0;
         for (const auto & d : model.devices) {
@@ -1287,8 +1314,23 @@ struct moe_cache_pins {
             budget /= n_dev;
         }
 #endif
+        // Subtract both cudaHostRegister pins (tab.total_bytes) and partial-pin CUDA_Host buffers (partial_total)
+        // so the two pinning mechanisms share one RAM budget and never double-count available memory.
+        const size_t rem_budget = (partial_total < budget && tab.total_bytes < budget - partial_total)
+            ? budget - partial_total - tab.total_bytes
+            : 0;
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        const size_t rem      = std::min(rem_budget, rem_free);
+        if (partial_active && rem == 0) {
+            LLAMA_LOG_INFO("%s: skipping in-place mmap pinning: no remaining budget (partial_host=%.2f MiB, reg=%.2f MiB, avail=%.2f MiB, margin=%.2f MiB, cap=%.2f MiB)\n",
+                __func__,
+                partial_total / (1024.0 * 1024.0),
+                tab.total_bytes / (1024.0 * 1024.0),
+                ram_free / (1024.0 * 1024.0),
+                margin / (1024.0 * 1024.0),
+                budget / (1024.0 * 1024.0));
+            return 0;
+        }
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
@@ -1792,7 +1834,8 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
-        bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+        bool host = true;         // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+        bool pinned_host = false; // all of its experts are in the device's pinned host buffer (e.g. CUDA_Host)
 
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
         // a graph looks up all the layers of the group on one side: the host (lru and the slot maps) or the device
@@ -2097,6 +2140,7 @@ struct llama_moe_cache::impl {
     const bool stream_selective = stream_prefill && (batched_prefill ? enabled_default_true("LLAMA_MOE_PREFILL_STREAM_SELECTIVE") : enabled("LLAMA_MOE_PREFILL_STREAM_SELECTIVE"));
     const bool stream_lookahead = stream_selective && enabled_default_true("LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD");
     const bool trace_prefill = enabled("LLAMA_MOE_PREFILL_TRACE");
+    bool prefill_multi_group_logged = false;
     std::vector<uint32_t> prefill_hits;
 
     // Cross-ubatch prompt-continuation state for U4 delta reuse across chunks of the same prompt.
@@ -2406,6 +2450,10 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+
+    // per-group stats indexed parallel to groups, kept aligned across borrow push_back/pop_back
+    std::vector<stats> group_stats_dev;
+    std::vector<stats> group_stats_host;
 
     mutable std::atomic<size_t> cb_early_invoked { 0 };
     mutable std::atomic<size_t> cb_between_passes_invoked { 0 };
@@ -2805,8 +2853,15 @@ struct llama_moe_cache::impl {
                 continue;
             }
 
+            ggml_backend_buffer_type_t dev_buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[id].backend));
+            const bool all_pinned_host = dev_buft_host != nullptr &&
+                std::all_of(experts.begin(), experts.end(), [&](const ggml_tensor * t) {
+                    return t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == dev_buft_host;
+                });
+
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) {
-                return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows;
+                return g.id == id && g.pinned_host == all_pinned_host &&
+                    llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows;
             });
             if (it == groups.end()) {
                 groups.emplace_back();
@@ -2814,6 +2869,7 @@ struct llama_moe_cache::impl {
                 it->id = id;
                 it->ref = experts;
                 it->scale_rows = scale_rows;
+                it->pinned_host = all_pinned_host;
             }
 
             layers[il].phys_il = (int32_t) il;
@@ -3253,12 +3309,15 @@ struct llama_moe_cache::impl {
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
                     const size_t dev_state_bytes = g.dev.buf ? ggml_backend_buffer_get_size(g.dev.buf.get()) : 0;
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth, dev_state=%.2f MiB, policy=%s)\n", __func__,
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth, dev_state=%.2f MiB, policy=%s, pinned_host=%d, in_graph=%d)\n", __func__,
                         g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
-                        (double) g.n_slots/(g.layers.size()*n_expert_used), dev_state_bytes/1024.0/1024.0, evict_policy_name(evict_policy));
+                        (double) g.n_slots/(g.layers.size()*n_expert_used), dev_state_bytes/1024.0/1024.0, evict_policy_name(evict_policy),
+                        g.pinned_host ? 1 : 0, g.dev.ok ? 1 : 0);
                 }
             }
         }
+        group_stats_dev.resize(groups.size());
+        group_stats_host.resize(groups.size());
 
         if (!no_alloc) {
             const auto mappings = model.get_mappings();
@@ -5000,6 +5059,10 @@ struct llama_moe_cache::impl {
         const size_t served = hp.n_cpu.exchange(0);
         const size_t n_cpu = (json_stats || chonk_profile) ? size_t(counts[2] - g.dev.counts[2]) : served;
         stats_small.add_device(counts, g.dev.counts, expert_bytes, n_cpu);
+        const size_t ig = (size_t) (&g - groups.data());
+        if (ig < group_stats_dev.size()) {
+            group_stats_dev[ig].add_device(counts, g.dev.counts, expert_bytes, n_cpu);
+        }
         std::copy(std::begin(counts), std::end(counts), g.dev.counts);
         g.dev.dev_newer = false;
     }
@@ -5401,6 +5464,13 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        if ((size_t) l.ig < group_stats_host.size()) {
+            stats & gst = group_stats_host[l.ig];
+            gst.hits   += n_hit;
+            gst.misses += fills.size() + cpu.size();
+            gst.cpu    += cpu.size();
+            gst.bytes  += bytes;
+        }
         if (chonk_profile) {
             if (prof_host_layer.size() < layers.size()) {
                 prof_host_layer.resize(layers.size());
@@ -5543,10 +5613,11 @@ struct llama_moe_cache::impl {
         }
 
         group gb;
-        gb.id         = id;
-        gb.ref        = gs.ref;
-        gb.scale_rows = gs.scale_rows;
-        gb.n_slots    = n_slots;
+        gb.id          = id;
+        gb.ref         = gs.ref;
+        gb.scale_rows  = gs.scale_rows;
+        gb.n_slots     = n_slots;
+        gb.pinned_host = gs.pinned_host;
         // the large ubatches run the final layer only for their outputs, so the last layers cost them the least
         for (auto it = gs.layers.rbegin(); it != gs.layers.rend() && (int32_t) gb.layers.size() < n_move; ++it) {
             if (*it < n_layer_main) {
@@ -5559,6 +5630,8 @@ struct llama_moe_cache::impl {
 
         const int32_t ib = (int32_t) groups.size();
         groups.push_back(std::move(gb));
+        group_stats_dev.emplace_back();
+        group_stats_host.emplace_back();
         // Validate device state before moving layers so init_dev failure rolls back cleanly.
         if (wide || groups[igs].dev.ok) {
             const size_t before = devices[id].buf_size;
@@ -5578,6 +5651,8 @@ struct llama_moe_cache::impl {
                 devices[id].borrow.n_bytes = 0;
                 devices[id].buf_size = before;
                 groups.pop_back();
+                group_stats_dev.pop_back();
+                group_stats_host.pop_back();
                 return;
             }
         }
@@ -6039,6 +6114,24 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0) {
+                continue;
+            }
+            const stats sd = ig < group_stats_dev.size()  ? group_stats_dev[ig]  : stats{};
+            const stats sh = ig < group_stats_host.size() ? group_stats_host[ig] : stats{};
+            const size_t n_dev  = sd.hits + sd.misses;
+            const size_t n_host = sh.hits + sh.misses;
+            if (n_dev == 0 && n_host == 0 && !json_stats) {
+                continue;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: group %zu (%zu layers, %d slots, pinned=%d, in_graph=%d, borrowed=%d): "
+                           "dev hits=%zu misses=%zu (%.2f%%, %.2f MiB), host hits=%zu misses=%zu (%.2f%%, %.2f MiB)\n",
+                ig, g.layers.size(), g.n_slots, g.pinned_host ? 1 : 0, g.dev.ok ? 1 : 0, is_borrowed((int32_t) ig) ? 1 : 0,
+                sd.hits, sd.misses, n_dev ? 100.0*sd.hits/n_dev : 0.0, sd.bytes/1024.0/1024.0,
+                sh.hits, sh.misses, n_host ? 100.0*sh.hits/n_host : 0.0, sh.bytes/1024.0/1024.0);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
@@ -6220,6 +6313,10 @@ bool llama_moe_cache::required(const llama_model & model) {
     return false;
 }
 
+size_t llama_moe_cache::pinned_bytes() {
+    return moe_cache_pins::total_pinned_bytes();
+}
+
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
     return pimpl->get_experts(w, il);
 }
@@ -6323,6 +6420,10 @@ bool llama_moe_cache::begin_prefill(ggml_backend_sched_t sched, uint32_t tokens,
         }
         if (!c.is_borrowed(l.ig)) {
             if (p->pool && p->pool != &g) {
+                if (!c.prefill_multi_group_logged) {
+                    LLAMA_LOG_INFO("%s: prefill streaming disabled: multiple non-borrowed MoE cache groups (e.g. partial host pinning)\n", __func__);
+                    c.prefill_multi_group_logged = true;
+                }
                 return false;
             }
             p->pool = &g;

@@ -117,6 +117,9 @@ public:
     // fills in the fields of the cache
     void runtime_status(llama_chonk_runtime_status & out) const;
 
+    // bytes currently pinned in place via register_host_buffer across live MoE caches
+    static size_t pinned_bytes();
+
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;

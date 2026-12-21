@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -175,6 +176,12 @@ struct llama_model_loader {
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+
+    // optional partial CUDA_Host pinning of selected MoE layers under --load-mode auto
+    // (inert when partial_pin_buft == nullptr)
+    ggml_backend_buffer_type_t partial_pin_buft = nullptr;
+    std::unordered_set<int32_t> partial_pin_layers;
+    std::vector<int32_t> partial_pin_order;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

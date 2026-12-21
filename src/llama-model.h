@@ -1059,6 +1059,13 @@ struct llama_model {
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 
+    // optional partial CUDA_Host MoE pinning state (keeps partial-pin and llama_moe_cache host pins on one RAM budget)
+    size_t partial_pin_bytes() const;
+    size_t partial_pin_reserve_bytes() const;
+    bool   partial_pin_active() const;
+    bool   partial_pin_layer_capped() const;
+    static size_t partial_pin_total_bytes();
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 
