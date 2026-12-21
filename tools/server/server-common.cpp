@@ -1680,8 +1680,8 @@ json oaicompat_chat_params_parse(
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
         }
-        if (!json_schema.is_null()) {
-            // only a few models natively support response_format and tools, but none have support yet
+        if (!json_schema.is_null() && !common_chat_templates_support_tools_with_schema(opt.tmpls.get())) {
+            // only a few models natively support response_format and tools
             throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
         }
     }

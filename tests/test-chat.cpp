@@ -10072,6 +10072,317 @@ static void test_msg_diffs_compute() {
     }
 }
 
+// Mistral NemoChonk handler (LLAMA_NEMOCHONK_PARSER=1). Expected prompts were produced by mistral_common 1.13.1
+// with the model's tekken.json, except where marked as our own choice.
+
+// the text-only template embedded in the GGUF
+static const char * NEMOCHONK_EMBEDDED_TEMPLATE = R"({{- bos_token -}}
+{%- if messages[0]['role'] == 'system' -%}
+    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '[INST]' + message['content'] + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- message['content'] + eos_token -}}
+    {%- elif not (loop.first and message['role'] == 'system') -%}
+        {{- raise_exception('Expected text messages with user, assistant or initial system role') -}}
+    {%- endif -%}
+{%- endfor -%})";
+
+static void nemochonk_set_env(bool on) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_NEMOCHONK_PARSER", on ? "1" : "");
+#else
+    if (on) {
+        setenv("LLAMA_NEMOCHONK_PARSER", "1", 1);
+    } else {
+        unsetenv("LLAMA_NEMOCHONK_PARSER");
+    }
+#endif
+}
+
+// true when text is a prefix of the grammar, or with complete a whole sentence of it
+static bool nemochonk_grammar_accepts(const std::string & grammar_str, const std::string & text, bool complete = false) {
+    auto grammar = build_grammar(grammar_str);
+    assert_equals(true, grammar != nullptr);
+    for (const unsigned char c : text) { // ASCII only
+        llama_grammar_accept(grammar.get(), c);
+        if (llama_grammar_get_stacks(grammar.get()).empty()) {
+            return false;
+        }
+    }
+    const auto & stacks = llama_grammar_get_stacks(grammar.get());
+    return !complete || std::any_of(stacks.begin(), stacks.end(), [](const auto & stack) { return stack.empty(); });
+}
+
+static void test_nemochonk(bool detailed_debug) {
+    LOG_DBG("%s\n", __func__);
+
+    const char * path   = "models/templates/mistralai-NemoChonk.jinja";
+    const char * schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}, "required": ["amount"]})";
+
+    // without the opt-in the template keeps the Ministral 3 handler
+    nemochonk_set_env(false);
+    {
+        auto tmpls = common_chat_templates_init(nullptr, read_file(path), "<s>", "</s>");
+        assert_equals(false, common_chat_templates_support_tools_with_schema(tmpls.get()));
+        common_chat_templates_inputs inputs;
+        inputs.messages    = { message_user };
+        inputs.json_schema = schema;
+        assert_contains(common_chat_templates_apply(tmpls.get(), inputs).grammar, "```");
+    }
+
+    nemochonk_set_env(true);
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, read_file(path), "<s>", "</s>"));
+    common_chat_templates_ptr embedded(common_chat_templates_init(nullptr, NEMOCHONK_EMBEDDED_TEMPLATE, "<s>", "</s>"));
+    auto tst = peg_tester(path, detailed_debug);
+    nemochonk_set_env(false);
+
+    auto msg = [](const std::string & role, const std::string & content, const std::string & reasoning = "") {
+        common_chat_msg m;
+        m.role              = role;
+        m.content           = content;
+        m.reasoning_content = reasoning;
+        return m;
+    };
+    const auto user = msg("user", "q");
+
+    auto inputs_for = [&](std::vector<common_chat_msg> msgs) {
+        common_chat_templates_inputs inputs;
+        inputs.messages         = std::move(msgs);
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        return inputs;
+    };
+    auto apply = [&](const common_chat_templates_inputs & inputs) {
+        return common_chat_templates_apply(tmpls.get(), inputs);
+    };
+    auto render = [&](std::vector<common_chat_msg> msgs) {
+        return apply(inputs_for(std::move(msgs))).prompt.str();
+    };
+
+    const std::string HIGH = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+
+    // 1. json_schema reaches [MODEL_SETTINGS], the answer is bare JSON
+    {
+        auto inputs        = inputs_for({ user });
+        inputs.json_schema = R"({"type": "object"})";
+        const auto params  = apply(inputs);
+        assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
+                      params.prompt.str());
+        assert_not_contains(params.grammar, "```");
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, "```"));
+        assert_equals(true, nemochonk_grammar_accepts(params.grammar, R"([THINK]x[/THINK]{"a": 1})", true));
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, R"([THINK]x{"a": 1})", true));
+    }
+    tst.test(R"([THINK]Need JSON[/THINK]{"amount": 1.5})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .json_schema(schema)
+        .expect_reasoning("Need JSON")
+        .expect_content(R"({"amount": 1.5})")
+        .run();
+
+    // 2. tools together with json_schema
+    assert_equals(true, common_chat_templates_support_tools_with_schema(tmpls.get()));
+    assert_equals(false, common_chat_templates_support_tools_with_schema(embedded.get()));
+    tst.test(R"([THINK]call[/THINK][TOOL_CALLS]special_function[ARGS]{"arg1": 1})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .tools({ special_function_tool })
+        .json_schema(schema)
+        .expect_reasoning("call")
+        .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+        .run();
+    tst.test(R"([THINK]answer[/THINK]{"amount": 2})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .tools({ special_function_tool })
+        .json_schema(schema)
+        .expect_reasoning("answer")
+        .expect_content(R"({"amount": 2})")
+        .run();
+    {
+        auto inputs        = inputs_for({ user });
+        inputs.tools       = { special_function_tool };
+        inputs.json_schema = schema;
+        inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        const auto params  = apply(inputs);
+        assert_contains(params.prompt.str(), "[AVAILABLE_TOOLS]");
+        assert_contains(params.prompt.str(), "[MODEL_SETTINGS]{\"json_schema\": ");
+        assert_equals(false, params.grammar_lazy);
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, R"({"amount": 2})"));
+        assert_equals(true, nemochonk_grammar_accepts(params.grammar, R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"));
+    }
+
+    // 3. tool_choice "none": tools stay in the prompt as in mistral_common, [TOOL_CALLS] cannot be sampled or leak
+    {
+        auto inputs        = inputs_for({ user });
+        inputs.tools       = { special_function_tool };
+        inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+        const auto params  = apply(inputs);
+        assert_contains(params.prompt.str(), "[AVAILABLE_TOOLS]");
+        assert_equals(false, params.grammar_lazy);
+        assert_equals(true, nemochonk_grammar_accepts(params.grammar, "[THINK]r[/THINK]plain [text] [TOOL] ok"));
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, "Hello [TOOL_CALLS]"));
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, "[THINK]r[TOOL_CALLS]"));
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, "[THINK]r[/THINK][TOOL_CALLS]"));
+
+        // parse without the grammar, streaming every prefix
+        const std::string out = R"([THINK]r[/THINK]Sure.[TOOL_CALLS]special_function[ARGS]{"arg1": 1})";
+        common_chat_parser_params parser_params(params);
+        for (size_t i = 1; i <= out.size(); i++) {
+            const auto m = common_chat_peg_parse(params.parser, common_chat_input(out.substr(0, i)), i < out.size(), parser_params);
+            assert_not_contains(m.content, "[TOOL");
+            assert_equals(true, m.tool_calls.empty());
+            if (i == out.size()) {
+                assert_equals(std::string("Sure."), m.content);
+                assert_equals(std::string("r"), m.reasoning_content);
+            }
+        }
+
+        // a user grammar is not replaced: the server keeps it when the chat params carry none
+        inputs.grammar = "root ::= \"a\"";
+        assert_equals(std::string(), apply(inputs).grammar);
+    }
+
+    // 4. reasoning_effort and enable_thinking; the aliases and "none" are our own choice
+    for (const auto * tmpl : { tmpls.get(), embedded.get() }) {
+        auto settings = [&](const std::string & effort, bool enable_thinking) {
+            auto inputs = inputs_for({ user });
+            if (!effort.empty()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
+            }
+            inputs.enable_thinking = enable_thinking;
+            return common_chat_templates_apply(tmpl, inputs);
+        };
+        const std::vector<std::pair<std::string, std::string>> aliases = {
+            { "minimal", "low" }, { "low", "low" }, { "medium", "high" }, { "high", "high" }, { "xhigh", "max" }, { "max", "max" },
+        };
+        for (const auto & [in, out] : aliases) {
+            assert_equals("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"" + out + "\"}[/MODEL_SETTINGS][INST]q[/INST]",
+                          settings(in, true).prompt.str());
+        }
+        const std::string off = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]q[/INST][THINK][/THINK]";
+        for (const auto & params : { settings("none", true), settings("", false), settings("high", false) }) {
+            assert_equals(off, params.prompt.str());
+            assert_equals(std::string("[THINK][/THINK]"), params.generation_prompt);
+        }
+    }
+    {
+        auto inputs = inputs_for({ user });
+        inputs.chat_template_kwargs["reasoning_effort"] = "\"bogus\"";
+        bool threw = false;
+        try {
+            apply(inputs);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        assert_equals(true, threw);
+
+        const auto caps = common_chat_templates_get_caps(tmpls.get());
+        assert_equals(true, caps.at("reasoning_effort_rejected").get<std::vector<std::string>>().empty());
+    }
+    tst.test("Hi")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .enable_thinking(false)
+        .expect_content("Hi")
+        .run();
+
+    // 5. continuation and reasoning markers
+    {
+        auto inputs                   = inputs_for({ user, msg("assistant", "Hello, ") });
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        const auto params             = apply(inputs);
+        assert_equals("<s>" + HIGH + "[INST]q[/INST]Hello, ", params.prompt.str());
+        assert_equals(std::string("Hello, "), params.generation_prompt);
+
+        inputs.messages = { user, msg("assistant", "Hello, ", "r") };
+        assert_equals("<s>" + HIGH + "[INST]q[/INST][THINK]r[/THINK]Hello, ", apply(inputs).prompt.str());
+    }
+    tst.test("[THINK]one [THINK]two[/THINK]Hi")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_reasoning("one two")
+        .expect_content("Hi")
+        .run();
+    tst.test("[THINK]r[/THINK]  a[/THINK]b")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_reasoning("r")
+        .expect_content("  ab")
+        .run();
+    tst.test("Hi[/THINK] there")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .tools({ special_function_tool })
+        .expect_content("Hi there")
+        .run();
+    tst.test("[THINK]r[/THINK]\n\n [TOOL_CALLS]special_function[ARGS]{\"arg1\": 1}")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .tools({ special_function_tool })
+        .expect_reasoning("r")
+        .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+        .run();
+
+    // 6. tool calls
+    tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1}[TOOL_CALLS]special_function_with_opt[ARGS]{"arg1": 1, "arg2": 2})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .parallel_tool_calls(true)
+        .tools({ special_function_tool, special_function_tool_with_optional_param })
+        .expect_tool_calls({
+            { "special_function", R"({"arg1": 1})", {} },
+            { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+        })
+        .run();
+    for (const bool parallel : { false, true }) {
+        // missing [ARGS] and trailing text: the grammar rejects both, the parser accepts them
+        auto inputs                = inputs_for({ user });
+        inputs.tools               = { special_function_tool, special_function_tool_with_optional_param };
+        inputs.parallel_tool_calls = parallel;
+        const auto params          = apply(inputs);
+        assert_equals(true, params.grammar_lazy);
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, R"([TOOL_CALLS]special_function{"arg1": 1})"));
+        assert_equals(false, nemochonk_grammar_accepts(params.grammar, R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1} done)"));
+
+        const std::string out = R"([TOOL_CALLS]special_function_with_opt{"arg1": 1} trailing text)";
+        common_chat_parser_params parser_params(params);
+        for (size_t i = 1; i <= out.size(); i++) {
+            const auto m = common_chat_peg_parse(params.parser, common_chat_input(out.substr(0, i)), i < out.size(), parser_params);
+            assert_equals(std::string(), m.content);
+            if (i == out.size()) {
+                assert_equals(size_t(1), m.tool_calls.size());
+                assert_equals(std::string("special_function_with_opt"), m.tool_calls[0].name);
+                assert_equals(std::string(R"({"arg1": 1})"), m.tool_calls[0].arguments);
+            }
+        }
+    }
+
+    // 7. system reasoning_content and settings without a user turn
+    {
+        assert_equals("<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT]" + HIGH + "[INST]q[/INST]",
+                      render({ msg("system", "s", "hidden"), user }));
+        // as mistral_common: nothing by default
+        assert_equals(std::string("<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT]"), render({ msg("system", "s") }));
+        // our own choice: an explicit effort or schema is not dropped
+        auto inputs        = inputs_for({ msg("system", "s") });
+        inputs.json_schema = R"({"type": "object"})";
+        assert_equals(std::string("<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"),
+                      apply(inputs).prompt.str());
+        inputs                        = inputs_for({ msg("system", "s"), msg("assistant", "Hi") });
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        inputs.chat_template_kwargs["reasoning_effort"] = "\"max\"";
+        assert_equals(std::string("<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS]Hi"),
+                      apply(inputs).prompt.str());
+    }
+
+    // trailing spaces of finished assistant turns
+    assert_equals("<s>" + HIGH + "[INST]q[/INST]answer  \n</s>[INST]q[/INST]",
+                  render({ user, msg("assistant", "answer  \n "), user }));
+    assert_equals("<s>" + HIGH + "[INST]q[/INST]a \n\nb</s>[INST]q[/INST]",
+                  render({ user, msg("assistant", "a "), msg("assistant", "b "), user }));
+    assert_equals("<s>" + HIGH + "[INST]q[/INST][THINK]r[/THINK]a  </s>[INST]q[/INST]",
+                  render({ user, msg("assistant", "a  ", "r"), user }));
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -10157,6 +10468,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
         test_media_marker_marks();
+        test_nemochonk(detailed_debug);
         test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
