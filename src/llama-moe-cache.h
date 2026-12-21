@@ -99,6 +99,9 @@ public:
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 
+    // bytes currently pinned in place via register_host_buffer across live MoE caches
+    static size_t pinned_bytes();
+
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
