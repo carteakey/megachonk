@@ -2,6 +2,9 @@
 
 #include "common-float.cuh"
 #include "common-math.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "chonk-mxfp4-dot.cuh"
+#endif
 
 #include <cstdint>
 
@@ -308,25 +311,51 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 #define VDR_MXFP4_Q8_1_MMVQ 2
 #define VDR_MXFP4_Q8_1_MMQ  4
 
-static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+template<bool fast>
+static __device__ __forceinline__ int2 mxfp4_unpack(int q) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (fast) return chonk_mx::unpack(q);
+#endif
+    return get_int_from_table_16(q, kvalues_mxfp4);
+}
 
-    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+template<bool fast>
+static __device__ __forceinline__ float mxfp4_dot_float(int sum) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (fast) return chonk_mx::from_biased(sum + chonk_mx::bias);
+#endif
+    return float(sum);
+}
 
-    const int * q8 = (const int *) bq8_1->qs + iqs;
-
+template<bool fast>
+static __device__ __forceinline__ float mxfp4_dot_unscaled(
+        const block_mxfp4 * bq4, const int * q8, int iqs) {
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
         const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        const int2 v = mxfp4_unpack<fast>(aux_q4);
 
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
 
+    return mxfp4_dot_float<fast>(sumi);
+}
+
+static __device__ __forceinline__ float mxfp4_dot(
+        const void * vbq, const block_q8_1 * bq8_1, int kbx, int iqs, bool fast) {
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+    const float sum = fast ? mxfp4_dot_unscaled<true>(bq4, q8, iqs)
+                           : mxfp4_dot_unscaled<false>(bq4, q8, iqs);
     const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
-    return d * sumi;
+    return d * sum;
+}
+
+static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return mxfp4_dot(vbq, bq8_1, kbx, iqs, false);
 }
 
 #define VDR_NVFP4_Q8_1_MMVQ 4

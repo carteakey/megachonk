@@ -349,6 +349,8 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    bool n_max_explicit = false;
+    int32_t mtp_tail_cap = 0; // total proposals including suffix, zero follows n_max
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -401,6 +403,7 @@ struct common_params_speculative_ngram_cache {
 };
 
 struct common_params_speculative {
+    bool suffix_hybrid = false;
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
     double synth_len = -1.0;
@@ -416,6 +419,12 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    bool chonk_tree = false;
+
+    // decoupled target recurrent rollback reserve (0 = legacy: follow draft.n_max)
+    // allows wide exact-match / ngram verification without raising neural draft.n_max
+    int32_t n_rs_seq_max = 0;
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
@@ -425,7 +434,7 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+        const bool needs_draft_rs = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
@@ -433,8 +442,20 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
+        const bool has_ngram = std::any_of(types.begin(), types.end(), [&](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE  ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K   ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD     ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+        });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t base = needs_draft_rs ? (uint32_t) std::max(0, draft.n_max) : 0u;
+        if (n_rs_seq_max > 0 && (needs_draft_rs || has_ngram)) {
+            const uint32_t req = (uint32_t) std::min(n_rs_seq_max, 63);
+            base = std::max(base, req);
+        }
+        return base;
     }
 };
 
@@ -603,6 +624,13 @@ struct common_params {
     bool escape            = true;  // escape "\n", "\r", "\t", "\'", "\"", and "\\"
     bool multiline_input   = false; // reverse the usage of `\`
     bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
+    bool chonk_batch_1k = false;
+    bool chonk_turbo = false;
+    bool chonk_bevy = false;
+    bool chonk_decode_priority = false;
+    bool chonk_multi_slot = true; // merge -np 8/16/32 decode waves; LLAMA_CHONK_MULTI_SLOT=0 disables
+    int32_t chonk_coalesce_ms = -1; // use profile default
+    int32_t chonk_draft_cutoff = 8;
     bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
     bool no_perf           = false; // disable performance metrics
     bool show_timings      = true;  // show timing information on CLI

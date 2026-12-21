@@ -169,6 +169,9 @@ if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
 
+# v2_c3: the target greedy argmax gate, CPU only (runs on Windows shared builds too)
+llama_build_and_test(test-target-greedy-argmax.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
 set(LLAMA_CONTEXT_TEST_SRC
     test-llama-context.cpp
@@ -183,6 +186,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+    llama_build_and_test(test-tekken-num3.cpp LABEL behavior LINK llama)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
@@ -446,7 +450,34 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+    llama_build_and_test(test-chonk-prefill-batch.cpp LABEL main LINK ggml)
+    llama_build_and_test(test-chonk-dsa-radix.cpp LABEL main LINK ggml)
+    llama_build_and_test(test-chonk-superbatch.cpp LABEL main LINK ggml)
+    if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-chonk-indexer.cpp LABEL main LINK ggml)
+    endif()
+    llama_build_and_test(test-chonk-proxy.cpp LABEL main LINK ggml)
+    target_include_directories(test-chonk-proxy PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_build_and_test(test-chonk-spmoe-prefetch.cpp LABEL main LINK ggml)
+    llama_build_and_test(test-cuda-graph-cache.cpp LABEL main LINK ggml)
 endif()
+
+add_executable(test-chonk-multiuser test-chonk-multiuser.cpp)
+target_compile_features(test-chonk-multiuser PRIVATE cxx_std_17)
+llama_test(test-chonk-multiuser LABEL main)
+
+add_executable(test-chonk-ca2 test-chonk-ca2.cpp)
+target_compile_features(test-chonk-ca2 PRIVATE cxx_std_17)
+target_include_directories(test-chonk-ca2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
+llama_test(test-chonk-ca2 LABEL main)
+
+add_executable(test-chonk-cold-tail test-chonk-cold-tail.cpp)
+target_compile_features(test-chonk-cold-tail PRIVATE cxx_std_17)
+llama_test(test-chonk-cold-tail LABEL main)
+
+add_executable(test-chonk-dmtp5-suffix test-chonk-dmtp5-suffix.cpp)
+target_compile_features(test-chonk-dmtp5-suffix PRIVATE cxx_std_17)
+llama_test(test-chonk-dmtp5-suffix LABEL main)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-moe-cache.h"
 
 #include "llama-kv-cache-dsv4.h"
 
@@ -1197,6 +1198,25 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
 
         // the reference normalizes only when it routes to more than one expert
+        auto build_shared = [&]() -> ggml_tensor * {
+            ggml_tensor * ffn_shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+            return ffn_shexp;
+        };
+
+        ggml_tensor * ffn_shexp = nullptr;
+        std::function<void()> after_lookup;
+        if (layer.ffn_up_shexp != nullptr && moe_cache && moe_cache->can_prefetch(*this, il)) {
+            after_lookup = [&]() {
+                ffn_shexp = build_shared();
+                ggml_build_forward_expand(gf, ffn_shexp);
+            };
+        }
+
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
                 layer.ffn_up_exps,
@@ -1207,15 +1227,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
+                il, logits,
+                nullptr, nullptr, nullptr, 1e-5f, after_lookup);
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (!ffn_shexp) {
+            ffn_shexp = build_shared();
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

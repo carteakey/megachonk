@@ -1,4 +1,5 @@
 #include "models.h"
+#include "moe-shared.h"
 #include "llama-kv-cache-msa.h"
 #include <cmath>
 #include <vector>
@@ -562,6 +563,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
             cb(cur, "ffn_out", il);
         } else {
             // routed experts (swigluoai MoE)
+            llm_shared_ffn shared{*this, model.layers[il], cur, LLM_FFN_SWIGLU_OAI_MOE, il, "ffn_shexp"};
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     model.layers[il].ffn_gate_inp,
                     model.layers[il].ffn_up_exps,
@@ -572,17 +574,11 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     LLM_FFN_SWIGLU_OAI_MOE, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    il,
+                    nullptr, nullptr, nullptr, nullptr, 1e-5f, shared.after_lookup());
             cb(moe_out, "ffn_moe_out", il);
 
-            // shared expert (swigluoai)
-            ggml_tensor * ffn_shexp = build_ffn(cur,
-                    model.layers[il].ffn_up_shexp,   NULL,
-                    model.layers[il].ffn_gate_shexp, NULL,
-                    model.layers[il].ffn_down_shexp, NULL,
-                    NULL,
-                    LLM_FFN_SWIGLU_OAI_MOE, LLM_FFN_PAR, il);
-            cb(ffn_shexp, "ffn_shexp", il);
+            ggml_tensor * ffn_shexp = shared.get();
 
             cur = ggml_add(ctx0, moe_out, ffn_shexp);
             cb(cur, "ffn_out", il);

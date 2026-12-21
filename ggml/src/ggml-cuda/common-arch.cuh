@@ -110,6 +110,10 @@ static bool cp_async_available(const int cc) {
 }
 
 static constexpr bool blackwell_mma_available(const int cc) {
+#ifdef GGML_CUDA_GENERIC_SM120
+    // Generic sm_120 has no block-scaled MMA. Match device code and host dispatch.
+    return false;
+#endif
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_BLACKWELL &&
            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_RUBIN;
 }

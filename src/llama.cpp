@@ -15,6 +15,7 @@
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "chonk-turbo.h"
 
 #include <algorithm>
 #include <cassert>
@@ -120,6 +121,7 @@ const char * llama_version(void) {
 }
 
 void llama_backend_init(void) {
+    chonk_turbo_apply();
     ggml_time_init();
 
     // needed to initialize f16 tables

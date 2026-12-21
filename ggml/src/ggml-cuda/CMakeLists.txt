@@ -18,6 +18,18 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
+    # M131 begin
+    option(CHONK_SM120A_MXFP4_TC "Build experimental routed MXFP4 x MXFP8 kernel" OFF)
+    if (CHONK_SM120A_MXFP4_TC)
+        # Check before the backend promotes plain 120 to 120a.
+        if (NOT "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES OR
+            CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120(-real|-virtual)?(;|$)" OR
+            CUDAToolkit_VERSION VERSION_LESS "12.8")
+            message(FATAL_ERROR "CHONK_SM120A_MXFP4_TC needs CUDA >=12.8 and explicit 120a-real without generic 120")
+        endif()
+    endif()
+    # M131 end
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
@@ -130,6 +142,10 @@ if (CUDAToolkit_FOUND)
                             )
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
+
+    if (CHONK_SM120A_MXFP4_TC)
+        target_compile_definitions(ggml-cuda PRIVATE CHONK_SM120A_MXFP4_TC=1)
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)

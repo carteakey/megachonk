@@ -16,6 +16,37 @@
 // llama architecture queries
 //
 
+// Only single-sequence greedy MTP proposals can request the compact head.
+struct llama_chonk_proposal {
+    llama_token recent[512];
+    float result[2]; // negative token means the normal sampler is required
+};
+LLAMA_API bool llama_chonk_has_proxy(const llama_context * ctx);
+LLAMA_API int32_t llama_chonk_draft_step(llama_context * ctx, llama_batch_ext * batch, llama_chonk_proposal & proposal);
+
+// Server-only compact NemoChonk probe (null batch) or one temporary [root,A,AA,B] decode.
+// Caller must remove at least B in a single suffix cut, then replay B at root+1 if it won.
+LLAMA_API int32_t llama_chonk_verify_w4(llama_context * ctx, llama_batch_ext * batch);
+
+// Install an owned, token-only chain on a supported MTP context. Caller detaches and frees it.
+LLAMA_API llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id);
+// v2_c3: the same token-only argmax chain for any GPU-output context, e.g. the target of a pure
+// greedy request, optionally after a clone of logit_bias (e.g. ignore_eos masking). Only the sampled
+// token is copied back, no logits row. Caller detaches and frees it.
+LLAMA_API llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias);
+LLAMA_API llama_token llama_draft_to_target(const llama_model * model, llama_token row);
+LLAMA_API uint32_t    llama_chonk_superbatch_width(const llama_context * ctx);
+LLAMA_API uint32_t    llama_moe_cache_graph_limit(const llama_context * ctx);
+
+// U3 SP-MoE speculative expert prefetch epoch & hint hooks (disabled unless LLAMA_CHONK_SPMOE_PREFETCH=1)
+LLAMA_API bool llama_chonk_spmoe_enabled(void);
+LLAMA_API void llama_chonk_spmoe_epoch_open (struct llama_context * ctx, llama_seq_id seq_id);
+LLAMA_API void llama_chonk_spmoe_draft_hint (struct llama_context * ctx, llama_seq_id seq_id,
+        int32_t depth, llama_token prev_tok, llama_token proposed_tok);
+LLAMA_API void llama_chonk_spmoe_epoch_seal (struct llama_context * ctx, llama_seq_id seq_id);
+LLAMA_API void llama_chonk_spmoe_epoch_close(struct llama_context * ctx, llama_seq_id seq_id,
+        int32_t kept_depth, bool mismatch);
+
 // all the LLM architectures known to the library
 LLAMA_API std::vector<llm_arch> llama_arch_all();
 
@@ -231,3 +262,124 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// Opt-in critical-path profiler API (LLAMA_CHONK_PROFILE=1).
+// All calls are no-ops returning false/0 when disabled.
+//
+
+static constexpr size_t LLAMA_CHONK_WIDTH_BINS = 33;
+
+struct llama_chonk_fill_event {
+    uint64_t seq;
+    uint64_t t_fork;
+    uint64_t t_fill_start;
+    uint64_t t_fill_end;
+    uint64_t t_consumer_ready;
+    uint64_t t_join_done;
+    uint64_t bytes;
+    int32_t  il;
+    int32_t  bank_idx;
+    int32_t  n_copied;
+    int32_t  n_max;
+    int32_t  stream_idx;
+    int32_t  join_kind;
+};
+
+struct llama_chonk_moe_layer_stats {
+    int32_t  il = -1;
+    int32_t  ig = -1;
+    bool     borrowed = false;
+    uint64_t selected = 0;
+    uint64_t distinct = 0;
+    uint64_t hits = 0;
+    uint64_t gpu_misses = 0;
+    uint64_t cpu_misses = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t evicted = 0;
+    uint64_t prefetched_issued = 0;
+    uint64_t prefetched_warm = 0;
+};
+
+struct llama_chonk_moe_group_stats {
+    int32_t  ig = -1;
+    int32_t  n_slots = 0;
+    bool     borrowed = false;
+    uint64_t borrow_fills = 0;
+    uint64_t expert_bytes = 0;
+    uint64_t selected = 0;
+    uint64_t distinct = 0;
+    uint64_t hits = 0;
+    uint64_t gpu_misses = 0;
+    uint64_t cpu_misses = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t evicted = 0;
+    uint64_t prefetched_issued = 0;
+    uint64_t prefetched_warm = 0;
+};
+
+struct llama_chonk_moe_snapshot {
+    bool     enabled = false;
+    uint64_t tokens = 0;
+    uint64_t selected = 0;
+    uint64_t distinct = 0;
+    uint64_t hits = 0;
+    uint64_t gpu_misses = 0;
+    uint64_t cpu_misses = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t evicted = 0;
+    uint64_t prefetched_issued = 0;
+    uint64_t prefetched_warm = 0;
+    uint64_t borrow_fills = 0;
+    uint64_t prefill_batches = 0;
+    uint64_t prefill_layers_staged = 0;
+    uint64_t prefill_h2d_bytes = 0;
+    uint64_t prefill_d2d_bytes = 0;
+    uint64_t prefill_selected_pairs = 0;
+    uint64_t prefill_prestaged_pairs = 0;
+    uint64_t prefill_prestage_hits = 0;
+    double   prefill_ids_ms = 0.0;
+    double   prefill_stage_ms = 0.0;
+    double   prefill_drain_ms = 0.0;
+    std::vector<llama_chonk_moe_group_stats> groups;
+    std::vector<llama_chonk_moe_layer_stats> layers;
+};
+
+struct llama_chonk_cuda_snapshot {
+    bool     enabled = false;
+    uint64_t graph_replays = 0;
+    uint64_t graph_captures = 0;
+    uint64_t graph_updates = 0;
+    uint64_t graph_update_fails = 0;
+    uint64_t graph_eager = 0;
+    uint64_t eager_disabled = 0;
+    uint64_t eager_incompatible = 0;
+    uint64_t eager_warmup = 0;
+    uint64_t warmup_resets = 0;
+    uint64_t evictions = 0;
+    uint64_t invalidations = 0;
+    uint64_t mmid_sync_incompat = 0;
+    uint64_t mmid_mmvq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mmq_few[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mmq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mmvf[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mmf[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_sync_fallback[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_fused_mmvq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_fused_mmq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mxfp4_mmvq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mxfp4_mmq_few[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mmid_mxfp4_mmq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mm_mmvq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mm_mmq_few[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mm_mmq[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t mm_cublas[LLAMA_CHONK_WIDTH_BINS] = {};
+    uint64_t ring_overflows = 0;
+    uint64_t ring_head = 0;
+    uint64_t ring_drained = 0;
+};
+
+LLAMA_API bool   llama_chonk_profile_enabled();
+LLAMA_API bool   llama_chonk_profile_snapshot_moe(const struct llama_context * ctx, llama_chonk_moe_snapshot * out);
+LLAMA_API bool   llama_chonk_profile_snapshot_cuda(const struct llama_context * ctx, llama_chonk_cuda_snapshot * out);
+LLAMA_API size_t llama_chonk_profile_drain_fills(const struct llama_context * ctx, llama_chonk_fill_event * out, size_t max_events, uint64_t * overflows_out);

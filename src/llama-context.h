@@ -70,6 +70,8 @@ struct llama_context {
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
+    uint32_t superbatch_width() const;
+    uint32_t moe_cache_graph_limit() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
@@ -160,10 +162,11 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret, bool tree = false, const llama_chonk_proposal * proposal = nullptr,
+                              bool   superbatch = false);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, bool tree = false, llama_chonk_proposal * proposal = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -218,6 +221,17 @@ struct llama_context {
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // opt-in LLAMA_CHONK_PROFILE=1 telemetry accessors (read-only / no model state mutation)
+    bool   chonk_profile_snapshot_moe(struct llama_chonk_moe_snapshot & out) const;
+    bool   chonk_profile_snapshot_cuda(struct llama_chonk_cuda_snapshot & out) const;
+    size_t chonk_profile_drain_fills(struct llama_chonk_fill_event * out, size_t max_events, uint64_t * overflows_out) const;
+
+    // U3 SP-MoE speculative expert prefetch epoch hooks (no-op unless LLAMA_CHONK_SPMOE_PREFETCH=1)
+    void   chonk_spmoe_epoch_open (llama_seq_id seq_id);
+    void   chonk_spmoe_draft_hint (llama_seq_id seq_id, int32_t depth, llama_token prev_tok, llama_token proposed_tok);
+    void   chonk_spmoe_epoch_seal (llama_seq_id seq_id);
+    void   chonk_spmoe_epoch_close(llama_seq_id seq_id, int32_t kept_depth, bool mismatch);
 
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
@@ -438,6 +452,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    uint32_t pp_superbatch = 0; // reserved width for one causal NemoChonk prompt
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

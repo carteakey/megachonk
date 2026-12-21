@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-cache.h"
 
 float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
@@ -356,6 +357,25 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_ffn_norm", il);
 
+    auto build_shared = [&]() -> ggml_tensor * {
+        ggml_tensor * ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "mtp_ffn_shexp", il);
+        return ffn_shexp;
+    };
+
+    ggml_tensor * ffn_shexp = nullptr;
+    std::function<void()> after_lookup;
+    if (layer.ffn_up_shexp != nullptr && moe_cache && moe_cache->can_prefetch(*this, il)) {
+        after_lookup = [&]() {
+            ffn_shexp = build_shared();
+            ggml_build_forward_expand(gf, ffn_shexp);
+        };
+    }
+
     ggml_tensor * moe_out = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             layer.ffn_up_exps,
@@ -368,15 +388,13 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il,
             nullptr,
-            layer.ffn_gate_up_exps);
+            layer.ffn_gate_up_exps,
+            nullptr, nullptr, 1e-5f, after_lookup);
     cb(moe_out, "mtp_ffn_moe_out", il);
 
-    ggml_tensor * ffn_shexp = build_ffn(cur,
-            layer.ffn_up_shexp, nullptr,
-            layer.ffn_gate_shexp, nullptr,
-            layer.ffn_down_shexp, nullptr,
-            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    cb(ffn_shexp, "mtp_ffn_shexp", il);
+    if (!ffn_shexp) {
+        ffn_shexp = build_shared();
+    }
 
     cur = ggml_add(ctx0, moe_out, ffn_shexp);
     cb(cur, "mtp_ffn_out", il);
@@ -644,6 +662,26 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
             cb(cur, "ffn_out", il);
         } else {
             // MoE branch
+            auto build_shared = [&]() -> ggml_tensor * {
+                ggml_tensor * ffn_shexp =
+                    build_ffn(cur,
+                        model.layers[il].ffn_up_shexp, NULL,
+                        model.layers[il].ffn_gate_shexp, NULL,
+                        model.layers[il].ffn_down_shexp, NULL,
+                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+                return ffn_shexp;
+            };
+
+            ggml_tensor * ffn_shexp = nullptr;
+            std::function<void()> after_lookup;
+            if (model.layers[il].ffn_up_shexp != nullptr && moe_cache && moe_cache->can_prefetch(*this, il)) {
+                after_lookup = [&]() {
+                    ffn_shexp = build_shared();
+                    ggml_build_forward_expand(gf, ffn_shexp);
+                };
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
                 model.layers[il].ffn_up_exps,
@@ -656,18 +694,15 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il,
                 nullptr,
-                model.layers[il].ffn_gate_up_exps);
+                model.layers[il].ffn_gate_up_exps,
+                nullptr, nullptr, 1e-5f, after_lookup);
             cb(moe_out, "ffn_moe_out", il);
 
             // FFN shared expert
             {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
+                if (!ffn_shexp) {
+                    ffn_shexp = build_shared();
+                }
 
                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
                 cb(cur, "ffn_out", il);

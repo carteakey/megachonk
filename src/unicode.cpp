@@ -1414,9 +1414,9 @@ static std::vector<size_t> unicode_regex_split_custom_youtu(const std::string & 
     return bpe_offsets;
 }
 
-// flint pre-tokenizer, part 3: case-split words, punctuation runs, whitespace runs
-// the std::regex fallback recurses per char of a whitespace run and overflows small thread stacks
-static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::string & text, const std::vector<size_t> & offsets) {
+// Flint, Tekken, and Tekken NUM3 share the same case-split word and whitespace alternatives.
+// the std::regex fallback recurses per char of a long run and overflows MSVC / small thread stacks
+static std::vector<size_t> unicode_regex_split_custom_case_words(const std::string & text, const std::vector<size_t> & offsets, bool tekken, bool tekken_num3) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
 
@@ -1437,18 +1437,24 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
         auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
             return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
         };
+        // Tekken tests ASCII case after collapsing non-ASCII letters to category bytes.
         // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]: letters except lowercase, plus marks
         auto _is_upper_class = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
-            return f.is_accent_mark || (f.is_letter && !f.is_lowercase);
+            const bool excluded = tekken ? (_get_cpt(pos) >= 'a' && _get_cpt(pos) <= 'z') : f.is_lowercase;
+            return f.is_accent_mark || (f.is_letter && !excluded);
         };
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
         auto _is_lower_class = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
-            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
+            const bool excluded = tekken ? (_get_cpt(pos) >= 'A' && _get_cpt(pos) <= 'Z') : f.is_uppercase;
+            return f.is_accent_mark || (f.is_letter && !excluded);
         };
         auto _is_ps = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
+            if (tekken) {
+                return pos < offset_end && !f.is_whitespace && !f.is_letter && !f.is_number;
+            }
             return f.is_punctuation || f.is_symbol;
         };
 
@@ -1463,7 +1469,7 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
 
         // optional contraction suffix; the regex classes are ASCII-only, so no case folding
         auto _contraction = [&] (size_t end) -> size_t {
-            if (_get_cpt(end) == '\'' && end + 1 < offset_end) {
+            if (!tekken && _get_cpt(end) == '\'' && end + 1 < offset_end) {
                 const uint32_t c1 = _get_cpt(end + 1);
                 if (c1 == 's' || c1 == 'S' || c1 == 't' || c1 == 'T' || c1 == 'm' || c1 == 'M' || c1 == 'd' || c1 == 'D') {
                     end += 2;
@@ -1556,7 +1562,23 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
                 continue;
             }
 
-            //  ?[\p{P}\p{S}]+[\r\n]*
+            // Tekken groups numbers from the right, including non-ASCII digits.
+            if (tekken_num3 && _get_flags(pos).is_number) {
+                size_t end = pos + 1;
+                while (_get_flags(end).is_number) {
+                    end++;
+                }
+                _add_token(pos);
+                pos += 1 + (end - pos - 1) % 3;
+                _add_token(pos);
+                while (pos < end) {
+                    pos += 3;
+                    _add_token(pos);
+                }
+                continue;
+            }
+
+            // Flint:  ?[\p{P}\p{S}]+[\r\n]*  Tekken:  ?[^\s\p{L}\p{N}]+[\r\n/]*
             size_t ps_ini = pos;
             if (cpt == ' ' && _is_ps(pos + 1)) {
                 ps_ini = pos + 1;
@@ -1568,7 +1590,7 @@ static std::vector<size_t> unicode_regex_split_custom_flint_words(const std::str
                 while (_is_ps(end)) {
                     end++;
                 }
-                while (_get_cpt(end) == '\r' || _get_cpt(end) == '\n') {
+                while (_get_cpt(end) == '\r' || _get_cpt(end) == '\n' || (tekken && _get_cpt(end) == '/')) {
                     end++;
                 }
                 _add_token(pos);
@@ -1861,7 +1883,11 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "[가-힣ㄱ-\u318E]+|[！…“”‘’—：；，、-〿︰-\uFE4F]+|[ㄅ-\u312F]+|[一-龥぀-ゟ゠-ヿ]+") {
         bpe_offsets = unicode_regex_split_custom_youtu(text, offsets);
     } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
-        bpe_offsets = unicode_regex_split_custom_flint_words(text, offsets);
+        bpe_offsets = unicode_regex_split_custom_case_words(text, offsets, false, false);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_case_words(text, offsets, true, false);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_case_words(text, offsets, true, true);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {
         // tiny_aya digit grouping pattern from tokenizer.json:
         //   {"type": "Split", "pattern": {"Regex": "\\d{1,3}(?=(?:\\d{3})*\\b)"}, "behavior": "Isolated"}

@@ -807,6 +807,11 @@ static void llama_sampler_chain_backend_apply(
             smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
         }
     }
+
+    if (chain->draft_token_only) {
+        GGML_ASSERT(data->sampled && !data->probs && !data->candidates);
+        data->logits = nullptr; // build_sampling would otherwise request a second, full D2H copy
+    }
 }
 
 static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
@@ -4035,6 +4040,35 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
     /* .backend_reset     = */ llama_sampler_logit_bias_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
 };
+
+// Only the private token-only greedy chain, optionally with one fixed bias.
+// Reuse the ordinary bias inputs and broadcast the same vector over all rows.
+ggml_tensor * llama_sampler_batch_top1(llama_sampler * sampler, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits) {
+    auto * chain = llama_sampler_chain_get(sampler, -1);
+    const auto * state = chain ? static_cast<const llama_sampler_chain *>(chain->ctx) : nullptr;
+    if (!state || !state->is_init || !state->draft_token_only || state->samplers.empty() ||
+            state->samplers.size() > 2 || !state->samplers.back().is_backend ||
+            state->samplers.back().ptr->iface != &llama_sampler_greedy_i) {
+        return nullptr;
+    }
+    if (state->samplers.size() == 2) {
+        const auto & pre = state->samplers.front();
+        if (!pre.is_backend || pre.ptr->iface != &llama_sampler_logit_bias_i) {
+            return nullptr;
+        }
+        const auto * bias = static_cast<const llama_sampler_logit_bias *>(pre.ptr->ctx);
+        if (bias->n_vocab != logits->ne[0] || bias->logit_bias.size() != 1) {
+            return nullptr;
+        }
+        llama_sampler_data data = {};
+        data.logits = ggml_view_1d(ctx, logits, logits->ne[0], 0);
+        llama_sampler_logit_bias_backend_apply(pre.ptr, ctx, gf, &data);
+        // The row addition itself stays outside the graph. Only its RHS is shared.
+        GGML_ASSERT(data.logits->op == GGML_OP_ADD);
+        logits = ggml_add(ctx, logits, data.logits->src[1]);
+    }
+    return ggml_set_name(ggml_argmax(ctx, logits), "chonk_w31_top1");
+}
 
 struct llama_sampler * llama_sampler_init_logit_bias(
                          int32_t   n_vocab,

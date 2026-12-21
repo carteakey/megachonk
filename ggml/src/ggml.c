@@ -1128,9 +1128,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "GATED_DELTA_PRODUCT",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1247,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "gated_delta_product(q, k, v, g, beta, s)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6678,6 +6682,72 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * state,
         int64_t               K) {
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+}
+
+// ggml_gated_delta_product
+
+struct ggml_tensor * ggml_gated_delta_product(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state) {
+    return ggml_gated_delta_product_ext(ctx, q, k, v, g, beta, state, 1);
+}
+
+struct ggml_tensor * ggml_gated_delta_product_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        int32_t               n_slots) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16);
+    GGML_ASSERT(k->type == q->type && v->type == q->type);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+
+    const int64_t S_k      = q->ne[0];
+    const int64_t H        = q->ne[1];
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_seqs   = q->ne[3];
+    const int64_t S_v      = v->ne[0];
+    const int64_t R        = v->ne[2];
+
+    GGML_ASSERT(R >= 1);
+    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H && k->ne[2] == R*n_tokens && k->ne[3] == n_seqs);
+    GGML_ASSERT(v->ne[1] == H && v->ne[3] == n_tokens*n_seqs);
+    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
+    GGML_ASSERT(beta->ne[0] == 1 && beta->ne[1] == H && beta->ne[2] == R*n_tokens && beta->ne[3] == n_seqs);
+    GGML_ASSERT(state->ne[0] == S_k && state->ne[1] == S_v && state->ne[2] == H && state->ne[3] == n_seqs);
+
+    // rows are contiguous; v keeps its own update and token strides (a merged R*T reshape of the NemoChonk
+    // value view would cross into the next token's channels)
+    GGML_ASSERT(q->nb[0] == ggml_type_size(q->type) && k->nb[0] == ggml_type_size(k->type) && v->nb[0] == ggml_type_size(v->type));
+    GGML_ASSERT(ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k));
+    GGML_ASSERT(ggml_is_contiguous(g) && ggml_is_contiguous(beta));
+    GGML_ASSERT(state->nb[0] == sizeof(float));
+    GGML_ASSERT(v->nb[1] >= S_v*v->nb[0] && v->nb[2] >= H*v->nb[1] && v->nb[3] >= R*v->nb[2]);
+
+    GGML_ASSERT(n_slots >= 1 && n_slots <= n_tokens);
+    const int64_t ne[4] = { S_v*H, n_tokens*n_seqs + S_k*n_seqs*n_slots, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) R);
+    ggml_set_op_params_i32(result, 1, n_slots);
+
+    result->op     = GGML_OP_GATED_DELTA_PRODUCT;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+
+    return result;
 }
 
 // ggml_lightning_indexer

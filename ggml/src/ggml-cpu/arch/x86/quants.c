@@ -1014,7 +1014,48 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     int ib = 0;
     float sumf = 0;
 
-#if defined __AVX2__
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
+    // Shift E2M1 integer LUT (kvalues_fp4 in [-12, 12]) by +12 into unsigned [0, 24]
+    // so vpdpbusd (u8 * i8 -> i32) handles full [-128, 127] int8 activations with zero overflow.
+    static const uint8_t kvalues_fp4_u8[16] = {
+        12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+    };
+    const __m128i lut128  = _mm_loadu_si128((const __m128i *) kvalues_fp4_u8);
+    const __m512i lut512  = _mm512_broadcast_i32x4(lut128);
+    const __m512i m4b_512 = _mm512_set1_epi8(0x0f);
+    const __m512i ones_u8 = _mm512_set1_epi8(1);
+    const __m512i zero_i  = _mm512_setzero_si512();
+
+    __m512 accum = _mm512_setzero_ps();
+
+    for (; ib + 1 < nb; ib += 2) {
+        const __m128i b0 = _mm_loadu_si128((const __m128i *) x[ib + 0].qs);
+        const __m128i b1 = _mm_loadu_si128((const __m128i *) x[ib + 1].qs);
+        const __m256i n0 = MM256_SET_M128I(_mm_srli_epi16(b0, 4), b0);
+        const __m256i n1 = MM256_SET_M128I(_mm_srli_epi16(b1, 4), b1);
+        const __m512i nib = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1), m4b_512);
+        const __m512i q4u = _mm512_shuffle_epi8(lut512, nib);
+
+        const __m256i y0 = _mm256_loadu_si256((const __m256i *) y[ib + 0].qs);
+        const __m256i y1 = _mm256_loadu_si256((const __m256i *) y[ib + 1].qs);
+        const __m512i q8 = _mm512_inserti64x4(_mm512_castsi256_si512(y0), y1, 1);
+
+        const __m512i p32  = _mm512_dpbusd_epi32(zero_i, q4u, q8);
+        const __m512i s32  = _mm512_dpbusd_epi32(zero_i, ones_u8, q8);
+        // Exact 12 * s32 = ((s32 + 2 * s32) << 2)
+        const __m512i s12  = _mm512_slli_epi32(_mm512_add_epi32(s32, _mm512_slli_epi32(s32, 1)), 2);
+        const __m512i diff = _mm512_sub_epi32(p32, s12);
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(y[ib + 0].d) * GGML_CPU_E8M0_TO_FP32_HALF(x[ib + 0].e);
+        const float d1 = GGML_CPU_FP16_TO_FP32(y[ib + 1].d) * GGML_CPU_E8M0_TO_FP32_HALF(x[ib + 1].e);
+        const __m512 scale = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d0)), _mm256_set1_ps(d1), 1);
+
+        accum = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(diff), accum);
+    }
+
+    sumf = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(accum), _mm512_extractf32x8_ps(accum, 1)));
+
+#elif defined __AVX2__
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
     const __m128i m4b  = _mm_set1_epi8(0x0f);

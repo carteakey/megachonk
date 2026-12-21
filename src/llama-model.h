@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "llama-arch.h"
+#include "llama-dualbank.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
@@ -833,6 +834,10 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    ggml_type dual_iq = GGML_TYPE_COUNT;
+    std::map<int, chonk_db::layer> dual_layers;
+    std::unordered_map<const ggml_tensor *, chonk_db::projection> dual_projections;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -932,6 +937,9 @@ struct llama_model {
 
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
+    ggml_tensor * mtp_proxy = nullptr; // immutable 2-bit draft prefix
+    uint32_t mtp_hot = 0; // compact resident expert bank, separate NemoChonk draft only
+    std::vector<llama_token> draft_output_vocab_map; // NemoChonk prefix, indexed by output row
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark

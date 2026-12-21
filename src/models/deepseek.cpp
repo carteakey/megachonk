@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-cache.h"
 
 void llama_model_deepseek::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -136,6 +137,26 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
             cb(cur, "ffn_out", il);
         } else {
             // MoE branch
+            auto build_shared = [&]() -> ggml_tensor * {
+                ggml_tensor * ffn_shexp =
+                    build_ffn(cur,
+                        model.layers[il].ffn_up_shexp, NULL,
+                        model.layers[il].ffn_gate_shexp, NULL,
+                        model.layers[il].ffn_down_shexp, NULL,
+                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+                return ffn_shexp;
+            };
+
+            ggml_tensor * ffn_shexp = nullptr;
+            std::function<void()> after_lookup;
+            if (model.layers[il].ffn_up_shexp != nullptr && moe_cache && moe_cache->can_prefetch(*this, il)) {
+                after_lookup = [&]() {
+                    ffn_shexp = build_shared();
+                    ggml_build_forward_expand(gf, ffn_shexp);
+                };
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
                 model.layers[il].ffn_up_exps,
@@ -146,18 +167,15 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
                 LLM_FFN_SILU, false,
                 hparams.expert_weights_scale,
                 LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
-                il);
+                il,
+                nullptr, nullptr, nullptr, nullptr, 1e-5f, after_lookup);
             cb(moe_out, "ffn_moe_out", il);
 
             // FFN shared expert
             {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
+                if (!ffn_shexp) {
+                    ffn_shexp = build_shared();
+                }
 
                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
                 cb(cur, "ffn_out", il);

@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sm86_cold_entropy_moe_router.cuh"
 
 #include "common.h"
 #include "fit.h"
@@ -611,6 +612,55 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct llama_sampler ** logit_bias) {
+    if (logit_bias) {
+        *logit_bias = nullptr;
+    }
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->params.n_probs != 0) {
+        return false;
+    }
+    const auto & p = gsmpl->params;
+    const int32_t n = llama_sampler_chain_n(gsmpl->chain);
+    bool active = false; // an enabled sampler ran before this one
+    for (int32_t i = 0; i < n; ++i) {
+        const llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        std::string name = llama_sampler_name(smpl);
+        if (!name.empty() && (name[0] == '+' || name[0] == '-')) {
+            name.erase(0, 1); // backend support marker
+        }
+        bool keeps_top;
+        if (!name.empty() && name[0] == '?') {
+            keeps_top = true; // llama_sampler_init_empty("?name"): the sampler was disabled at init
+        } else if (name == "greedy") {
+            return i == n - 1;
+        } else if (name == "logit-bias" && !active && logit_bias) {
+            // user bias + ignore_eos / suppressed tokens: replayed on the backend before its argmax
+            // (the same logit + bias add), so it must come before anything that reorders or masks
+            *logit_bias = smpl;
+            continue;
+        } else if (name == "top-k" || name == "top-p" || name == "min-p" || name == "top-n-sigma" ||
+                   name == "temp" || name == "temp-ext") {
+            keeps_top = true; // filters always keep the top token, positive scaling keeps the order
+        } else if (name == "penalties") {
+            keeps_top = p.penalty_last_n == 0 ||
+                (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f);
+        } else if (name == "dry") {
+            keeps_top = p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0;
+        } else if (name == "typical") {
+            keeps_top = p.typ_p >= 1.0f;
+        } else if (name == "xtc") {
+            keeps_top = p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f;
+        } else {
+            keeps_top = false; // late logit-bias, dist, mirostat, adaptive-p, infill, unknown
+        }
+        if (!keeps_top) {
+            return false;
+        }
+        active = active || name[0] != '?';
+    }
+    return false;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -623,6 +673,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // v2_c3: a token-only backend chain (llama_attach_target_argmax) copies back no logits row, so
+    // set_logits() would spend ~80-160 us/row filling 262k candidates from a stale host buffer
+    if (!grmr && !rbudget) {
+        const llama_token tok = llama_get_sampled_token_ith(ctx, idx);
+        if (tok != LLAMA_TOKEN_NULL && !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+            gsmpl->cur.assign(1, llama_token_data{tok, 0.0f, 1.0f});
+            cur_p = { gsmpl->cur.data(), 1, 0, false };
+            return tok;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 
@@ -705,8 +766,19 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
-
+        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (id != draft[i] && chonk_cold::routing_config().preset && !grammar_first && !gsmpl->params.backend_sampling &&
+                common_sampler_is_argmax(gsmpl) && llama_get_sampled_token_ith(ctx, idxs[i]) == LLAMA_TOKEN_NULL &&
+                id >= 0 && id < llama_vocab_n_tokens(vocab) && draft[i] >= 0 && draft[i] < llama_vocab_n_tokens(vocab) &&
+                !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, draft[i]) &&
+                !llama_vocab_is_control(vocab, id) && !llama_vocab_is_control(vocab, draft[i])) {
+            const float * logits = llama_get_logits_ith(ctx, idxs[i]);
+            if (logits) {
+                const float gap = logits[id] - logits[draft[i]];
+                // p_draft / p_winner >= 0.90 on raw logits (unit temperature).
+                if (gap >= 0 && gap <= 0.1053605156578263f) { id = draft[i]; }
+            }
+        }
         common_sampler_accept(gsmpl, id, true);
 
         result.push_back(id);

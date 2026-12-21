@@ -437,6 +437,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_GATED_DELTA_PRODUCT,
+
         GGML_OP_COUNT,
     };
 
@@ -2531,6 +2533,39 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // gated delta product: R Householder delta updates per token on a rectangular [S_k, S_v] state, one decay and
+    // one read per token (Mistral NemoChonk GDP, R = 3). Inputs use the GGML fastest-first layout:
+    //   q     : [S_k, H, n_tokens, n_seqs]       contiguous rows
+    //   k     : [S_k, H, R*n_tokens, n_seqs]     update-major: row 3*t + r is update r of token t
+    //   v     : [S_v, H, R, n_tokens*n_seqs]     may be a strided view: nb[2] is the update stride and nb[3] the
+    //                                            token stride, both in bytes; the two are never merged
+    //   g     : [1, H, n_tokens, n_seqs]         log decay, applied once before update 0
+    //   beta  : [1, H, R*n_tokens, n_seqs]
+    //   state : [S_k, S_v, H, n_seqs]            initial state, rows of S_k contiguous, nb[1..3] may be strided
+    //                                            (a square padded state can be read through a view)
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32.
+    // The output packs the read [S_v, H, n_tokens, n_seqs] (scaled by 1/sqrt(S_k)) followed by the final
+    // contiguous state [S_k, S_v, H, n_seqs].
+    GGML_API struct ggml_tensor * ggml_gated_delta_product(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state);
+
+    // Retain the last n_slots states (1..n_tokens), newest first, each [S_k, S_v, H, n_seqs].
+    GGML_API struct ggml_tensor * ggml_gated_delta_product_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int32_t               n_slots);
 
     // DSA lightning indexer
     //

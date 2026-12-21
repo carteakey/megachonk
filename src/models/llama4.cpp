@@ -1,4 +1,5 @@
 #include "models.h"
+#include "moe-shared.h"
 
 void llama_model_llama4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -213,6 +214,7 @@ llama_model_llama4::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
                     LLM_NORM_RMS, il);
             cb(cur, "ffn_norm", il);
 
+            llm_shared_ffn shared{*this, model.layers[il], ffn_inp_normed, LLM_FFN_SILU, il, "ffn_moe_shexp"};
             ggml_tensor * moe_out = build_moe_ffn(ffn_inp_normed,
                     model.layers[il].ffn_gate_inp,
                     model.layers[il].ffn_up_exps,
@@ -223,16 +225,10 @@ llama_model_llama4::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
                     LLM_FFN_SILU, false,
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
-                    il);
+                    il,
+                    nullptr, nullptr, nullptr, nullptr, 1e-5f, shared.after_lookup());
 
-            // Shared experts
-            ggml_tensor * shexp_out = build_ffn(ffn_inp_normed,
-                model.layers[il].ffn_up_shexp,   NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(shexp_out, "ffn_moe_shexp", il);
+            ggml_tensor * shexp_out = shared.get();
 
             cur = ggml_add(ctx0, moe_out, shexp_out);
             cb(cur, "ffn_moe_out_merged", il);

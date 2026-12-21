@@ -2588,6 +2588,75 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
+        {"--profile"}, "NAME",
+        "batch-1k: target-only text serving, continuous batching, 4 ms idle admission and decode priority",
+        [](common_params & params, const std::string & value) {
+            if (value != "batch-1k") {
+                throw std::invalid_argument("expected batch-1k");
+            }
+            params.chonk_batch_1k = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-batch-coalesce-ms"}, "N",
+        "idle completion admission window in ms (0-50, default 0 or 4 with batch-1k)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 50) {
+                throw std::invalid_argument("expected 0-50 ms");
+            }
+            params.chonk_coalesce_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-decode-priority"},
+        "pack text prompts proportionally, cap mixed prefill and suppress new drafts at load",
+        [](common_params & params) {
+            params.chonk_decode_priority = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-multi-slot"},
+        {"--no-chonk-multi-slot"},
+        "merge concurrent decode slots into one MoE ubatch (default: on; env LLAMA_CHONK_MULTI_SLOT=0 disables)",
+        [](common_params & params, bool value) {
+            params.chonk_multi_slot = value;
+        }
+    ).set_env("LLAMA_CHONK_MULTI_SLOT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-suffix-hybrid"},
+        "prompt suffix first, optional single-slot draft fallback (default off)",
+        [](common_params & params) { params.speculative.suffix_hybrid = true; }
+    ).set_env("CHONK_SUFFIX_HYBRID").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ludicrous"},
+        "prune cold MoE misses below 8% of selected weight (Mean KLD <=0.0100; CHONK_COLD_TAIL_THRESH overrides, default off)",
+        [](common_params &) {
+            if (!std::getenv("CHONK_COLD_TAIL_THRESH")) {
+                common_set_env("CHONK_COLD_TAIL_THRESH", "0.08");
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--chonk-turbo"},
+        "enable the proven 0-ULP NemoChonk auto-profile (GDP3 compact, NOVA_ALL, MMQ_FEW_IQ, dual-bank stream, fused wide step, shortcut overlap)",
+        [](common_params & params) { params.chonk_turbo = true; }
+    ).set_env("CHONK_TURBO").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--chonk-bevy"},
+        "enable M115 Bevy 2-lane inter-request MoE wave scheduler metadata (default off)",
+        [](common_params & params) { params.chonk_bevy = true; }
+    ).set_env("CHONK_BEVY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-draft-cutoff"}, "N",
+        "disable new drafts at N concurrent decoders with --chonk-decode-priority (default 8)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("expected a positive decoder count");
+            }
+            params.chonk_draft_cutoff = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cb", "--cont-batching"},
         {"-nocb", "--no-cont-batching"},
         string_format("whether to enable continuous batching (a.k.a dynamic batching) (default: %s)", params.cont_batching ? "enabled" : "disabled"),
@@ -4297,14 +4366,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+        string_format("neural draft limit (default: %d, single-stream greedy NemoChonk MTP: 5 plus suffix up to 7, explicit limit 0..6)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-rs-seq-max"}, "N",
+        string_format("decoupled recurrent rollback snapshot reserve for wide exact-match verification, 0=follow --spec-draft-n-max, max=63 (default: %d)", params.speculative.n_rs_seq_max),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 63) {
+                throw std::invalid_argument("spec-rs-seq-max must be between 0 and 63 inclusive");
+            }
+            params.speculative.n_rs_seq_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_RS_SEQ_MAX"));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

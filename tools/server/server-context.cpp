@@ -3,6 +3,10 @@
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
+#include "server-chonk.h"
+#include "chonk-tree.h"
+#include "../../src/chonk-dmtp.h"
+#include "sm86_cold_entropy_moe_router.cuh"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
@@ -16,8 +20,11 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-cpp.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/chonk-multiuser.h"
+#include "../../src/chonk-superbatch.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -27,6 +34,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -47,6 +57,252 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+namespace {
+
+FILE * chonk_profile_stream(bool & use_prefix) {
+    static FILE * fp = nullptr;
+    static bool   is_stderr = true;
+    static bool   initialized = false;
+    if (!initialized) {
+        initialized = true;
+        const char * path = std::getenv("LLAMA_CHONK_PROFILE_PATH");
+        if (path != nullptr && *path != '\0') {
+            fp = std::fopen(path, "w");
+            if (fp != nullptr) {
+                is_stderr = false;
+            }
+        }
+        if (fp == nullptr) {
+            fp = stderr;
+            is_stderr = true;
+        }
+    }
+    use_prefix = is_stderr;
+    return fp;
+}
+
+uint64_t chonk_profile_next_req_id() {
+    static std::atomic<uint64_t> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+uint64_t chonk_interval_union_ns(std::vector<std::pair<uint64_t, uint64_t>> & ivs) {
+    if (ivs.empty()) {
+        return 0;
+    }
+    std::sort(ivs.begin(), ivs.end());
+    uint64_t total = 0;
+    uint64_t cur_s = ivs[0].first;
+    uint64_t cur_e = ivs[0].second;
+    for (size_t i = 1; i < ivs.size(); ++i) {
+        if (ivs[i].first <= cur_e) {
+            if (ivs[i].second > cur_e) {
+                cur_e = ivs[i].second;
+            }
+        } else {
+            total += cur_e - cur_s;
+            cur_s = ivs[i].first;
+            cur_e = ivs[i].second;
+        }
+    }
+    total += cur_e - cur_s;
+    return total;
+}
+
+void chonk_write_width_delta(FILE * fp, const char * name, const uint64_t * a, const uint64_t * b, bool comma) {
+    std::fprintf(fp, "%s\"%s\":[", comma ? "," : "", name);
+    for (size_t i = 0; i < LLAMA_CHONK_WIDTH_BINS; ++i) {
+        const uint64_t d = b[i] >= a[i] ? b[i] - a[i] : 0;
+        std::fprintf(fp, "%s%" PRIu64, i ? "," : "", d);
+    }
+    std::fprintf(fp, "]");
+}
+
+void chonk_write_moe_delta(FILE * fp, const llama_chonk_moe_snapshot & a, const llama_chonk_moe_snapshot & b) {
+    auto diff = [](uint64_t bv, uint64_t av) -> uint64_t { return bv >= av ? bv - av : 0; };
+    std::fprintf(fp,
+            "{\"enabled\":%s,\"tokens\":%" PRIu64 ",\"selected\":%" PRIu64 ",\"distinct\":%" PRIu64
+            ",\"hits\":%" PRIu64 ",\"gpu_misses\":%" PRIu64 ",\"cpu_misses\":%" PRIu64
+            ",\"copied_bytes\":%" PRIu64 ",\"evicted\":%" PRIu64
+            ",\"prefetched_issued\":%" PRIu64 ",\"prefetched_warm\":%" PRIu64
+            ",\"borrow_fills\":%" PRIu64 ",\"prefill_batches\":%" PRIu64
+            ",\"prefill_layers_staged\":%" PRIu64 ",\"prefill_h2d_bytes\":%" PRIu64
+            ",\"prefill_d2d_bytes\":%" PRIu64 ",\"prefill_selected_pairs\":%" PRIu64
+            ",\"prefill_prestaged_pairs\":%" PRIu64 ",\"prefill_prestage_hits\":%" PRIu64
+            ",\"prefill_ids_ms\":%.4f,\"prefill_stage_ms\":%.4f,\"prefill_drain_ms\":%.4f",
+            b.enabled ? "true" : "false",
+            diff(b.tokens, a.tokens), diff(b.selected, a.selected), diff(b.distinct, a.distinct),
+            diff(b.hits, a.hits), diff(b.gpu_misses, a.gpu_misses), diff(b.cpu_misses, a.cpu_misses),
+            diff(b.copied_bytes, a.copied_bytes), diff(b.evicted, a.evicted),
+            diff(b.prefetched_issued, a.prefetched_issued), diff(b.prefetched_warm, a.prefetched_warm),
+            diff(b.borrow_fills, a.borrow_fills), diff(b.prefill_batches, a.prefill_batches),
+            diff(b.prefill_layers_staged, a.prefill_layers_staged), diff(b.prefill_h2d_bytes, a.prefill_h2d_bytes),
+            diff(b.prefill_d2d_bytes, a.prefill_d2d_bytes), diff(b.prefill_selected_pairs, a.prefill_selected_pairs),
+            diff(b.prefill_prestaged_pairs, a.prefill_prestaged_pairs), diff(b.prefill_prestage_hits, a.prefill_prestage_hits),
+            b.prefill_ids_ms - a.prefill_ids_ms, b.prefill_stage_ms - a.prefill_stage_ms, b.prefill_drain_ms - a.prefill_drain_ms);
+    std::fprintf(fp, ",\"groups\":[");
+    for (size_t i = 0; i < b.groups.size(); ++i) {
+        const auto & bg = b.groups[i];
+        const llama_chonk_moe_group_stats ag = (i < a.groups.size() && a.groups[i].ig == bg.ig) ? a.groups[i] : llama_chonk_moe_group_stats{};
+        std::fprintf(fp,
+                "%s{\"ig\":%d,\"n_slots\":%d,\"borrowed\":%s,\"borrow_fills\":%" PRIu64
+                ",\"expert_bytes\":%" PRIu64 ",\"selected\":%" PRIu64 ",\"distinct\":%" PRIu64
+                ",\"hits\":%" PRIu64 ",\"gpu_misses\":%" PRIu64 ",\"cpu_misses\":%" PRIu64
+                ",\"copied_bytes\":%" PRIu64 ",\"evicted\":%" PRIu64
+                ",\"prefetched_issued\":%" PRIu64 ",\"prefetched_warm\":%" PRIu64 "}",
+                i ? "," : "", bg.ig, bg.n_slots, bg.borrowed ? "true" : "false",
+                diff(bg.borrow_fills, ag.borrow_fills), bg.expert_bytes,
+                diff(bg.selected, ag.selected), diff(bg.distinct, ag.distinct),
+                diff(bg.hits, ag.hits), diff(bg.gpu_misses, ag.gpu_misses), diff(bg.cpu_misses, ag.cpu_misses),
+                diff(bg.copied_bytes, ag.copied_bytes), diff(bg.evicted, ag.evicted),
+                diff(bg.prefetched_issued, ag.prefetched_issued), diff(bg.prefetched_warm, ag.prefetched_warm));
+    }
+    std::fprintf(fp, "],\"layers\":[");
+    for (size_t i = 0; i < b.layers.size(); ++i) {
+        const auto & bl = b.layers[i];
+        const llama_chonk_moe_layer_stats al = (i < a.layers.size() && a.layers[i].il == bl.il) ? a.layers[i] : llama_chonk_moe_layer_stats{};
+        std::fprintf(fp,
+                "%s{\"il\":%d,\"ig\":%d,\"borrowed\":%s,\"selected\":%" PRIu64 ",\"distinct\":%" PRIu64
+                ",\"hits\":%" PRIu64 ",\"gpu_misses\":%" PRIu64 ",\"cpu_misses\":%" PRIu64
+                ",\"copied_bytes\":%" PRIu64 ",\"evicted\":%" PRIu64
+                ",\"prefetched_issued\":%" PRIu64 ",\"prefetched_warm\":%" PRIu64 "}",
+                i ? "," : "", bl.il, bl.ig, bl.borrowed ? "true" : "false",
+                diff(bl.selected, al.selected), diff(bl.distinct, al.distinct),
+                diff(bl.hits, al.hits), diff(bl.gpu_misses, al.gpu_misses), diff(bl.cpu_misses, al.cpu_misses),
+                diff(bl.copied_bytes, al.copied_bytes), diff(bl.evicted, al.evicted),
+                diff(bl.prefetched_issued, al.prefetched_issued), diff(bl.prefetched_warm, al.prefetched_warm));
+    }
+    std::fprintf(fp, "]}");
+}
+
+void chonk_write_cuda_delta(FILE * fp, const llama_chonk_cuda_snapshot & a, const llama_chonk_cuda_snapshot & b) {
+    auto diff = [](uint64_t bv, uint64_t av) -> uint64_t { return bv >= av ? bv - av : 0; };
+    std::fprintf(fp,
+            "{\"enabled\":%s,\"graph_replays\":%" PRIu64 ",\"graph_captures\":%" PRIu64
+            ",\"graph_updates\":%" PRIu64 ",\"graph_update_fails\":%" PRIu64
+            ",\"graph_eager\":%" PRIu64 ",\"eager_disabled\":%" PRIu64
+            ",\"eager_incompatible\":%" PRIu64 ",\"eager_warmup\":%" PRIu64
+            ",\"warmup_resets\":%" PRIu64 ",\"evictions\":%" PRIu64
+            ",\"invalidations\":%" PRIu64 ",\"mmid_sync_incompat\":%" PRIu64
+            ",\"ring_overflows\":%" PRIu64 ",\"ring_head\":%" PRIu64 ",\"ring_drained\":%" PRIu64,
+            b.enabled ? "true" : "false",
+            diff(b.graph_replays, a.graph_replays), diff(b.graph_captures, a.graph_captures),
+            diff(b.graph_updates, a.graph_updates), diff(b.graph_update_fails, a.graph_update_fails),
+            diff(b.graph_eager, a.graph_eager), diff(b.eager_disabled, a.eager_disabled),
+            diff(b.eager_incompatible, a.eager_incompatible), diff(b.eager_warmup, a.eager_warmup),
+            diff(b.warmup_resets, a.warmup_resets), diff(b.evictions, a.evictions),
+            diff(b.invalidations, a.invalidations), diff(b.mmid_sync_incompat, a.mmid_sync_incompat),
+            diff(b.ring_overflows, a.ring_overflows), b.ring_head, b.ring_drained);
+    chonk_write_width_delta(fp, "mmid_mmvq",          a.mmid_mmvq,          b.mmid_mmvq,          true);
+    chonk_write_width_delta(fp, "mmid_mmq_few",       a.mmid_mmq_few,       b.mmid_mmq_few,       true);
+    chonk_write_width_delta(fp, "mmid_mmq",           a.mmid_mmq,           b.mmid_mmq,           true);
+    chonk_write_width_delta(fp, "mmid_mmvf",          a.mmid_mmvf,          b.mmid_mmvf,          true);
+    chonk_write_width_delta(fp, "mmid_mmf",           a.mmid_mmf,           b.mmid_mmf,           true);
+    chonk_write_width_delta(fp, "mmid_sync_fallback", a.mmid_sync_fallback, b.mmid_sync_fallback, true);
+    chonk_write_width_delta(fp, "mmid_fused_mmvq",    a.mmid_fused_mmvq,    b.mmid_fused_mmvq,    true);
+    chonk_write_width_delta(fp, "mmid_fused_mmq",     a.mmid_fused_mmq,     b.mmid_fused_mmq,     true);
+    chonk_write_width_delta(fp, "mmid_mxfp4_mmvq",    a.mmid_mxfp4_mmvq,    b.mmid_mxfp4_mmvq,    true);
+    chonk_write_width_delta(fp, "mmid_mxfp4_mmq_few", a.mmid_mxfp4_mmq_few, b.mmid_mxfp4_mmq_few, true);
+    chonk_write_width_delta(fp, "mmid_mxfp4_mmq",     a.mmid_mxfp4_mmq,     b.mmid_mxfp4_mmq,     true);
+    chonk_write_width_delta(fp, "mm_mmvq",            a.mm_mmvq,            b.mm_mmvq,            true);
+    chonk_write_width_delta(fp, "mm_mmq_few",         a.mm_mmq_few,         b.mm_mmq_few,         true);
+    chonk_write_width_delta(fp, "mm_mmq",             a.mm_mmq,             b.mm_mmq,             true);
+    chonk_write_width_delta(fp, "mm_cublas",          a.mm_cublas,          b.mm_cublas,          true);
+    std::fprintf(fp, "}");
+}
+
+void chonk_write_fill_summary(FILE * fp, const std::vector<llama_chonk_fill_event> & fills, uint64_t overflows) {
+    uint64_t raw_fill_ns = 0, exposed_sum_ns = 0, hidden_sum_ns = 0, join_wait_sum_ns = 0, queue_delay_ns = 0;
+    uint64_t bytes = 0, empty_fills = 0, non_empty_fills = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> fill_ivs, wait_ivs, exposed_ivs;
+    fill_ivs.reserve(fills.size());
+    wait_ivs.reserve(fills.size());
+    exposed_ivs.reserve(fills.size());
+    struct jk_agg { uint64_t count = 0, bytes = 0, exposed_ns = 0, wait_ns = 0; };
+    jk_agg jk[6];
+    for (const auto & e : fills) {
+        if (e.n_copied <= 0) {
+            ++empty_fills;
+            continue;
+        }
+        ++non_empty_fills;
+        bytes += e.bytes;
+        if (e.t_fill_start > e.t_fork && e.t_fork > 0) {
+            queue_delay_ns += e.t_fill_start - e.t_fork;
+        }
+        uint64_t dur = 0;
+        if (e.t_fill_end > e.t_fill_start && e.t_fill_start > 0) {
+            dur = e.t_fill_end - e.t_fill_start;
+            raw_fill_ns += dur;
+            fill_ivs.emplace_back(e.t_fill_start, e.t_fill_end);
+        }
+        uint64_t exp = 0;
+        if (e.t_consumer_ready > 0 && e.t_fill_end > e.t_consumer_ready) {
+            exp = e.t_fill_end - e.t_consumer_ready;
+            exposed_sum_ns += exp;
+            exposed_ivs.emplace_back(e.t_consumer_ready, e.t_fill_end);
+        }
+        if (dur > 0 && e.t_consumer_ready > e.t_fill_start) {
+            const uint64_t ov = std::min<uint64_t>(e.t_fill_end, e.t_consumer_ready) - e.t_fill_start;
+            hidden_sum_ns += ov;
+        }
+        uint64_t jw = 0;
+        if (e.t_join_done > e.t_consumer_ready && e.t_consumer_ready > 0) {
+            jw = e.t_join_done - e.t_consumer_ready;
+            join_wait_sum_ns += jw;
+            wait_ivs.emplace_back(e.t_consumer_ready, e.t_join_done);
+        }
+        const int32_t k = (e.join_kind >= 0 && e.join_kind < 6) ? e.join_kind : 0;
+        jk[k].count++;
+        jk[k].bytes += e.bytes;
+        jk[k].exposed_ns += exp;
+        jk[k].wait_ns += jw;
+    }
+    const uint64_t fill_union_ns    = chonk_interval_union_ns(fill_ivs);
+    const uint64_t wait_union_ns    = chonk_interval_union_ns(wait_ivs);
+    const uint64_t exposed_union_ns = chonk_interval_union_ns(exposed_ivs);
+    const double eff_gbps   = raw_fill_ns > 0 ? (double) bytes / (double) raw_fill_ns : 0.0;
+    const double union_gbps = fill_union_ns > 0 ? (double) bytes / (double) fill_union_ns : 0.0;
+    std::fprintf(fp,
+            "{\"non_empty_fills\":%" PRIu64 ",\"empty_fills\":%" PRIu64 ",\"overflows\":%" PRIu64
+            ",\"bytes\":%" PRIu64 ",\"raw_fill_ms\":%.4f,\"fill_union_ms\":%.4f"
+            ",\"exposed_sum_ms\":%.4f,\"exposed_union_ms\":%.4f,\"hidden_sum_ms\":%.4f"
+            ",\"join_wait_sum_ms\":%.4f,\"wait_union_ms\":%.4f,\"queue_delay_ms\":%.4f"
+            ",\"eff_pcie_gbps\":%.4f,\"union_pcie_gbps\":%.4f,\"by_join_kind\":[",
+            non_empty_fills, empty_fills, overflows, bytes,
+            raw_fill_ns / 1e6, fill_union_ns / 1e6,
+            exposed_sum_ns / 1e6, exposed_union_ns / 1e6, hidden_sum_ns / 1e6,
+            join_wait_sum_ns / 1e6, wait_union_ns / 1e6, queue_delay_ns / 1e6,
+            eff_gbps, union_gbps);
+    for (int k = 0; k < 6; ++k) {
+        std::fprintf(fp, "%s{\"kind\":%d,\"count\":%" PRIu64 ",\"bytes\":%" PRIu64 ",\"exposed_ms\":%.4f,\"wait_ms\":%.4f}",
+                k ? "," : "", k, jk[k].count, jk[k].bytes, jk[k].exposed_ns / 1e6, jk[k].wait_ns / 1e6);
+    }
+    std::fprintf(fp, "]}");
+}
+
+void chonk_emit_fill_events_line(FILE * fp, bool use_prefix, uint64_t req_id, int32_t slot_id,
+        const char * phase, const std::vector<llama_chonk_fill_event> & fills, uint64_t overflows) {
+    static const bool emit_raw = []() {
+        const char * env = std::getenv("LLAMA_CHONK_PROFILE_FILLS");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (!emit_raw || fills.empty()) {
+        return;
+    }
+    std::fprintf(fp, "%s{\"event\":\"fill_events\",\"req_id\":%" PRIu64 ",\"slot_id\":%d,\"phase\":\"%s\",\"overflows\":%" PRIu64 ",\"events\":[",
+            use_prefix ? "CHONK_PROFILE " : "", req_id, slot_id, phase, overflows);
+    for (size_t i = 0; i < fills.size(); ++i) {
+        const auto & e = fills[i];
+        std::fprintf(fp, "%s[%" PRIu64 ",%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]",
+                i ? "," : "", e.seq, e.il, e.bank_idx, e.stream_idx, e.join_kind, e.n_copied,
+                e.bytes, e.t_fork, e.t_fill_start, e.t_fill_end, e.t_consumer_ready, e.t_join_done);
+    }
+    std::fprintf(fp, "]}\n");
+}
+
+} // namespace
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -61,8 +317,12 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    int32_t n_draft_lim = common_speculative_n_max(&params.speculative);
+    if (params.speculative.n_rs_seq_max > 0) {
+        n_draft_lim = std::max<int32_t>(n_draft_lim, (int32_t) params.speculative.need_n_rs_seq());
+    }
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, n_draft_lim);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -151,6 +411,7 @@ enum slot_state {
 struct server_slot; // forward declaration
 
 struct server_batch {
+    llama_token sibling = LLAMA_TOKEN_NULL; // temporary target row only
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
 
     struct token {
@@ -211,6 +472,7 @@ struct server_batch {
         tokens.clear();
         embd.clear();
         view.clear();
+        sibling           = LLAMA_TOKEN_NULL;
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
@@ -273,6 +535,11 @@ struct server_slot {
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+
+    // v2_c3: token-only argmax chain on ctx_tgt for pure greedy requests. It stays attached between
+    // such requests, so the scheduler is not re-reserved (~22 ms) for every request
+    llama_sampler_ptr tgt_argmax;
+    std::vector<llama_logit_bias> tgt_argmax_bias; // the request bias it was built with
 
     common_memory mem;
 
@@ -438,6 +705,57 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    // opt-in LLAMA_CHONK_PROFILE=1 per-request / per-round state (zero allocations when disabled)
+    struct chonk_prof_state {
+        bool     active = false;
+        bool     decode_started = false;
+        bool     prompt_emitted = false;
+        uint64_t req_id = 0;
+        int64_t  t_req_start_us = 0;
+        int64_t  t_prompt_done_us = 0;
+        int64_t  t_last_round_end_us = 0;
+        int64_t  round_idx = 0;
+        // current round scratch
+        int64_t  t_round_draft_us = 0;
+        int64_t  t_round_target_us = 0;
+        int64_t  t_round_sync_us = 0;
+        int64_t  t_round_catchup_us = 0;
+        int64_t  t_round_ckpt_us = 0;
+        int64_t  t_round_host_gap_us = 0;
+        int32_t  round_root_pos = 0;
+        int32_t  round_n_rows = 0;
+        bool     round_has_draft = false;
+        common_speculative_round_profile round_spec;
+        // cumulative decode totals
+        uint64_t n_rounds = 0, n_plain_rounds = 0, n_ngram_rounds = 0, n_mtp_rounds = 0, n_other_rounds = 0;
+        uint64_t n_replay_rounds = 0, n_verify_rows = 0, n_replay_rows = 0;
+        uint64_t n_rollback_rounds = 0, n_rollback_tokens = 0;
+        uint64_t n_ckpt_saves = 0, n_ckpt_fallbacks = 0;
+        uint64_t n_draft_forwards = 0, n_catchup_rows = 0, n_catchup_forwards = 0;
+        uint64_t n_state_h2d_rows = 0, n_state_d2h_rows = 0, n_ngram_resets = 0;
+        int64_t  t_draft_total_us = 0, t_target_total_us = 0, t_sync_total_us = 0;
+        int64_t  t_verify_total_us = 0, t_catchup_total_us = 0, t_accept_total_us = 0;
+        int64_t  t_ckpt_total_us = 0, t_host_gap_total_us = 0;
+        std::vector<uint64_t> per_pos_proposed, per_pos_accepted;
+        // snapshots isolating prompt-tail rows from decode
+        llama_chonk_moe_snapshot  moe_start, moe_prompt_end;
+        llama_chonk_cuda_snapshot cuda_start, cuda_prompt_end;
+        uint64_t prompt_fill_count = 0, prompt_fill_bytes = 0, prompt_fill_overflows = 0;
+
+        void reset_round() {
+            t_round_draft_us = 0;
+            t_round_target_us = 0;
+            t_round_sync_us = 0;
+            t_round_catchup_us = 0;
+            t_round_ckpt_us = 0;
+            t_round_host_gap_us = 0;
+            round_root_pos = 0;
+            round_n_rows = 0;
+            round_has_draft = false;
+            round_spec = {};
+        }
+    } chonk_prof;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -466,10 +784,13 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        chonk_prof = {};
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (!tgt_argmax) {
+            llama_set_sampler(ctx_tgt, id, nullptr); // a target argmax is kept, launch detaches it if unwanted
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1123,6 +1444,7 @@ private:
     llama_context * ctx_dft   = nullptr;
 
     common_speculative_init_result_ptr spec_init;
+    double tree_margin = -1;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
@@ -1265,6 +1587,126 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (params_base.chonk_batch_1k) {
+            const auto & sp = params_base.speculative;
+            if (!params_base.cont_batching || params_base.load_mtp || sp.has_dft() || sp.has_synth() ||
+                    std::any_of(sp.types.begin(), sp.types.end(), [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
+                SRV_ERR("%s", "batch-1k requires continuous batching and a target-only model without speculation\n");
+                return false;
+            }
+            params_base.chonk_decode_priority = true;
+            if (params_base.chonk_coalesce_ms < 0) {
+                params_base.chonk_coalesce_ms = 4;
+            }
+        }
+        auto & hybrid = params_base.speculative;
+        if (params_base.chonk_batch_1k || params_base.n_parallel >= 16) {
+            hybrid.suffix_hybrid = false; // no injected drafter or extra reserve under load
+        }
+        if (!params_base.chonk_multi_slot) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_CHONK_MULTI_SLOT", "0");
+#else
+            setenv("LLAMA_CHONK_MULTI_SLOT", "0", 1);
+#endif
+        }
+        if (params_base.n_parallel >= 8 && params_base.chonk_multi_slot && chonk_multiuser_coalesce_enabled()) {
+            params_base.chonk_decode_priority = true;
+            if (params_base.chonk_coalesce_ms < 0) {
+                params_base.chonk_coalesce_ms = 4;
+            }
+            SRV_INF("multi-slot serving: n_parallel=%d draft_cap=%d coalesce_ms=%d\n",
+                    params_base.n_parallel,
+                    chonk_multiuser_draft_cap(params_base.n_parallel, 8),
+                    params_base.chonk_coalesce_ms);
+        }
+        bool nemo_mtp = false;
+        // Resolve before fitting the target so RS and output reserves cover the longest verify.
+        if (hybrid.has_dft() && !hybrid.has_synth() && !hybrid.draft.probabilistic &&
+                chonk_tree::mtp_only(hybrid.types, COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) {
+            auto & draft = hybrid.draft;
+            gguf_context_ptr meta(gguf_init_from_file(draft.mparams.path.c_str(), {true, nullptr}));
+            const auto id = meta ? gguf_find_key(meta.get(), "general.architecture") : -1;
+            if (id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING &&
+                    std::strcmp(gguf_get_val_str(meta.get(), id), "nemochonk") == 0) {
+                nemo_mtp = true;
+                draft.n_max = std::min(draft.n_max, 6);
+                if (params_base.n_parallel == 1 && !draft.n_max_explicit && draft.n_max == 3) {
+                    draft.n_max = 5;
+                    draft.mtp_tail_cap = std::min({7, params_base.n_batch - 1, params_base.n_ubatch - 1});
+                    if (!hybrid.suffix_hybrid) hybrid.n_rs_seq_max = std::max(hybrid.n_rs_seq_max, draft.mtp_tail_cap);
+                }
+            }
+        }
+        const bool has_mtp_type = std::find(hybrid.types.begin(), hybrid.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != hybrid.types.end();
+        if (params_base.n_parallel == 1 && (has_mtp_type || nemo_mtp) &&
+                !hybrid.has_synth() && !hybrid.draft.probabilistic) {
+            const int32_t adapt_n = chonk_dmtp::adaptive_n_max(std::getenv("CHONK_MTP_ADAPTIVE_N"));
+            const int32_t ext_cap = chonk_dmtp::suffix_extend_cap(std::getenv("CHONK_SUFFIX_EXTEND_MTP"));
+            const int32_t batch_cap = std::max<int32_t>(0, std::min(params_base.n_batch, params_base.n_ubatch) - 1);
+            if (adapt_n > 0) {
+                hybrid.draft.n_max = std::min(adapt_n, batch_cap);
+            }
+            if (ext_cap > 0) {
+                hybrid.draft.mtp_tail_cap = std::min({ext_cap, chonk_dmtp::MAX_SUFFIX_DRAFT, batch_cap});
+            }
+            const int32_t need_rs = std::max(adapt_n > 0 ? hybrid.draft.n_max : 0,
+                                             ext_cap > 0 ? hybrid.draft.mtp_tail_cap : 0);
+            if (need_rs > 0 && !hybrid.suffix_hybrid) {
+                hybrid.n_rs_seq_max = std::max(hybrid.n_rs_seq_max, need_rs);
+            }
+        }
+        if (hybrid.suffix_hybrid) {
+            bool mtp = false;
+            bool simple = false;
+            for (auto t : hybrid.types) {
+                if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) mtp = true;
+                else if (t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) simple = true;
+                else if (t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE &&
+                         t != COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
+                    SRV_ERR("%s", "suffix hybrid supports only draft-simple or draft-mtp fallback\n");
+                    return false;
+                }
+            }
+            if (hybrid.has_synth() || !params.mmproj.path.empty() || params.embedding ||
+                    (simple && (!hybrid.has_dft() || mtp)) ||
+                    ((mtp || hybrid.has_dft()) && params_base.n_parallel != 1)) {
+                SRV_ERR("%s", "suffix hybrid requires text, real verification and -np 1 for neural fallback\n");
+                return false;
+            }
+            hybrid.types = { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+            if (mtp) hybrid.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+            else if (hybrid.has_dft()) hybrid.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+            if (!hybrid.n_rs_seq_max) hybrid.n_rs_seq_max = hybrid.draft.mtp_tail_cap > 0 ? hybrid.draft.mtp_tail_cap : 31;
+            int w = std::min({hybrid.n_rs_seq_max, params_base.n_batch / params_base.n_parallel - 1,
+                              params_base.n_ubatch - 1, 63});
+            if (w < 4) {
+                SRV_ERR("%s", "suffix hybrid needs room for a seed and at least four proposals\n");
+                return false;
+            }
+            hybrid.ngram_simple.size_m = (uint16_t) w;
+        }
+        tree_margin = chonk_tree::margin(std::getenv("LLAMA_CHONK_TREE_MTP"),
+                                         std::getenv("LLAMA_CHONK_TREE_MARGIN"));
+        if (tree_margin >= 0) {
+            auto & sp = params_base.speculative;
+            const auto zero = [](const char * name) {
+                const char * val = std::getenv(name);
+                if (!val || !*val) return true;
+                char * end = nullptr;
+                return std::strtod(val, &end) == 0 && end != val && !*end;
+            };
+            sp.chonk_tree = !sp.suffix_hybrid && params_base.n_parallel == 1 && params_base.mmproj.path.empty() &&
+                    !params_base.embedding && !sp.has_synth() && (sp.draft.n_max == 2 ||
+                    (nemo_mtp && sp.draft.n_max >= 4 && sp.draft.n_max <= 6)) &&
+                    chonk_tree::mtp_only(sp.types, COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+                    !sp.draft.probabilistic && !chonk_cold::routing_config().ppm &&
+                    zero("LLAMA_CHONK_ROUTE_BIAS") && zero("LLAMA_CHONK_SOFT_TOPK_TAU") &&
+                    zero("LLAMA_CHONK_COLD_FMT") && zero("GGML_CUDA_GRAPH_OPT");
+            if (sp.chonk_tree) sp.n_rs_seq_max = std::max(3, sp.n_rs_seq_max);
+            SRV_INF("tree-mtp configured=%d margin=%.3f\n", int(sp.chonk_tree), tree_margin);
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1555,6 +1997,7 @@ private:
             slots.emplace_back();
         }
 
+        if (hybrid.suffix_hybrid) hybrid.draft.ctx_tgt = ctx_tgt;
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
@@ -1569,6 +2012,13 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        if (hybrid.suffix_hybrid && (!spec || (ctx_dft &&
+                (ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
+                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL)))) {
+            SRV_ERR("%s", "suffix hybrid needs a working speculator and partial KV trim for neural fallback\n");
+            return false;
         }
 
         if (spec) {
@@ -1608,6 +2058,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (common_suffix_release(spec.get(), id_slot)) slots[id_slot].prompt_clear();
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -2125,8 +2576,35 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            // v2_c3 (opt-in): a request whose CPU chain is a pure argmax verifies on a GPU argmax and
+            // copies back one token per row instead of a 1 MiB logits row plus a 262k-candidate sort
+            static const bool tgt_argmax_opt_in = [] {
+                const char * env = std::getenv("LLAMA_TARGET_GREEDY_ARGMAX");
+                return env && std::strcmp(env, "1") == 0;
+            }();
+            const llama_sampler * tgt_bias = nullptr; // e.g. ignore_eos: -inf on every EOG token
+            const bool want_tgt_argmax = tgt_argmax_opt_in && !need_pre_sample_logits &&
+                    (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                    common_sampler_is_argmax(slot.smpl.get(), &tgt_bias);
+            const auto & req_bias = task.params.sampling.logit_bias; // suppressed tokens are fixed per vocab
+            const bool same_bias = slot.tgt_argmax_bias.size() == req_bias.size() &&
+                    std::equal(req_bias.begin(), req_bias.end(), slot.tgt_argmax_bias.begin(),
+                        [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token == b.token && a.bias == b.bias; });
+            if (slot.tgt_argmax && (!want_tgt_argmax || !same_bias)) {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.tgt_argmax.reset();
+            }
+            if (!slot.tgt_argmax && want_tgt_argmax) {
+                slot.tgt_argmax.reset(llama_attach_target_argmax(ctx_tgt, slot.id, tgt_bias));
+                slot.tgt_argmax_bias = req_bias;
+                SLT_INF(slot, "target greedy argmax %s (%zu biased tokens)\n",
+                        slot.tgt_argmax ? "enabled" : "unavailable, using CPU sampling", req_bias.size());
+            }
+
             // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling) {
+            if (slot.tgt_argmax) {
+                // attached by llama_attach_target_argmax
+            } else if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
@@ -2143,6 +2621,11 @@ private:
             }
         } else {
             slot.smpl.reset();
+            if (slot.tgt_argmax) {
+                // logits or all-token outputs (decision, embedding) need ctx_tgt without the argmax
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.tgt_argmax.reset();
+            }
         }
 
         // the per-request limit takes priority over the global one
@@ -2172,7 +2655,7 @@ private:
         // no prompt either, the session appends text and audio and asks for responses with its controls
         if (slot.task->type == SERVER_TASK_TYPE_REALTIME) {
             slot.rt = std::make_unique<server_realtime_slot>(ctx_tgt, mctx, slot.id, slot.n_ctx, slot.task->params.sampling,
-                                                             queue_results, slot.task->id, slot.task->index);
+                                                             queue_results, slot.task->id, static_cast<int>(slot.task->index));
             slot.prompt_clear();
             slot.stats.update_prompt_start();
             slot.state      = SLOT_STATE_GENERATING;
@@ -2516,6 +2999,92 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        if (llama_chonk_profile_enabled() && slot.chonk_prof.active) {
+            auto & cp = slot.chonk_prof;
+            llama_chonk_moe_snapshot moe_end;
+            llama_chonk_cuda_snapshot cuda_end;
+            std::vector<llama_chonk_fill_event> fills;
+            uint64_t fill_overflows = 0;
+            fills.resize(65536);
+            const size_t n_fills = llama_chonk_profile_drain_fills(ctx_tgt, fills.data(), fills.size(), &fill_overflows);
+            fills.resize(n_fills);
+            llama_chonk_profile_snapshot_moe(ctx_tgt, &moe_end);
+            llama_chonk_profile_snapshot_cuda(ctx_tgt, &cuda_end);
+
+            bool use_prefix = true;
+            FILE * fp = chonk_profile_stream(use_prefix);
+            const char * pfx = use_prefix ? "CHONK_PROFILE " : "";
+            chonk_emit_fill_events_line(fp, use_prefix, cp.req_id, slot.id, "decode", fills, fill_overflows);
+
+            const uint64_t E = slot.stats.n_gen_steps();
+            const uint64_t A = (uint64_t) slot.stats.n_draft_accepted;
+            const uint64_t D = (uint64_t) slot.stats.n_draft_tokens;
+            const uint64_t R = cp.n_rounds;
+            const uint64_t R_nonreplay = R >= cp.n_replay_rounds ? R - cp.n_replay_rounds : 0;
+            const uint64_t V = cp.n_verify_rows;
+            const double predicted_ms = slot.stats.t_gen_ms();
+            const double wall_sum_ms = (cp.t_draft_total_us + cp.t_target_total_us + cp.t_sync_total_us +
+                    cp.t_verify_total_us + cp.t_catchup_total_us + cp.t_accept_total_us +
+                    cp.t_ckpt_total_us + cp.t_host_gap_total_us) / 1000.0;
+            const int64_t row_closure_delta   = (int64_t) V - (int64_t) (R_nonreplay + D + cp.n_replay_rows);
+            const int64_t round_closure_delta = (int64_t) R_nonreplay - (int64_t) (E >= A ? E - A : 0);
+
+            std::fprintf(fp,
+                    "%s{\"event\":\"request_summary\",\"req_id\":%" PRIu64 ",\"slot_id\":%d"
+                    ",\"prompt_tokens\":%d,\"prompt_cached\":%d,\"n_gen\":%d"
+                    ",\"E\":%" PRIu64 ",\"A\":%" PRIu64 ",\"D\":%" PRIu64
+                    ",\"R\":%" PRIu64 ",\"R_nonreplay\":%" PRIu64
+                    ",\"R_plain\":%" PRIu64 ",\"R_ngram\":%" PRIu64 ",\"R_mtp\":%" PRIu64
+                    ",\"R_other\":%" PRIu64 ",\"R_replay\":%" PRIu64
+                    ",\"V\":%" PRIu64 ",\"replay_rows\":%" PRIu64
+                    ",\"rollback_rounds\":%" PRIu64 ",\"rollback_tokens\":%" PRIu64
+                    ",\"ckpt_saves\":%" PRIu64 ",\"ckpt_fallbacks\":%" PRIu64
+                    ",\"ngram_resets\":%" PRIu64 ",\"draft_forwards\":%" PRIu64
+                    ",\"catchup_rows\":%" PRIu64 ",\"catchup_forwards\":%" PRIu64
+                    ",\"state_h2d_rows\":%" PRIu64 ",\"state_d2h_rows\":%" PRIu64
+                    ",\"predicted_ms\":%.4f,\"e_per_r\":%.4f,\"v_per_e\":%.4f"
+                    ",\"ms_per_output\":%.4f,\"tok_per_s\":%.4f"
+                    ",\"row_closure_delta\":%" PRId64 ",\"round_closure_delta\":%" PRId64
+                    ",\"t_prompt_ms\":%.4f,\"draft_ms\":%.4f,\"target_ms\":%.4f,\"sync_ms\":%.4f"
+                    ",\"verify_ms\":%.4f,\"catchup_ms\":%.4f,\"accept_ms\":%.4f,\"ckpt_ms\":%.4f"
+                    ",\"host_gap_ms\":%.4f,\"wall_sum_ms\":%.4f,\"wall_residual_ms\":%.4f"
+                    ",\"prompt_fill_count\":%" PRIu64 ",\"prompt_fill_bytes\":%" PRIu64
+                    ",\"prompt_fill_overflows\":%" PRIu64 ",\"per_pos_proposed\":[",
+                    pfx, cp.req_id, slot.id,
+                    slot.task->n_tokens(), (int) slot.stats.n_prompt_cached, (int) slot.stats.n_gen,
+                    E, A, D, R, R_nonreplay,
+                    cp.n_plain_rounds, cp.n_ngram_rounds, cp.n_mtp_rounds, cp.n_other_rounds, cp.n_replay_rounds,
+                    V, cp.n_replay_rows, cp.n_rollback_rounds, cp.n_rollback_tokens,
+                    cp.n_ckpt_saves, cp.n_ckpt_fallbacks, cp.n_ngram_resets, cp.n_draft_forwards,
+                    cp.n_catchup_rows, cp.n_catchup_forwards, cp.n_state_h2d_rows, cp.n_state_d2h_rows,
+                    predicted_ms, R > 0 ? (double) E / (double) R : 0.0, E > 0 ? (double) V / (double) E : 0.0,
+                    E > 0 ? predicted_ms / (double) E : 0.0, predicted_ms > 0.0 ? 1000.0 * (double) E / predicted_ms : 0.0,
+                    row_closure_delta, round_closure_delta,
+                    slot.stats.t_prompt_ms(), cp.t_draft_total_us / 1000.0, cp.t_target_total_us / 1000.0,
+                    cp.t_sync_total_us / 1000.0, cp.t_verify_total_us / 1000.0, cp.t_catchup_total_us / 1000.0,
+                    cp.t_accept_total_us / 1000.0, cp.t_ckpt_total_us / 1000.0, cp.t_host_gap_total_us / 1000.0,
+                    wall_sum_ms, predicted_ms - wall_sum_ms,
+                    cp.prompt_fill_count, cp.prompt_fill_bytes, cp.prompt_fill_overflows);
+            for (size_t i = 0; i < cp.per_pos_proposed.size(); ++i) {
+                std::fprintf(fp, "%s%" PRIu64, i ? "," : "", cp.per_pos_proposed[i]);
+            }
+            std::fprintf(fp, "],\"per_pos_accepted\":[");
+            for (size_t i = 0; i < cp.per_pos_accepted.size(); ++i) {
+                std::fprintf(fp, "%s%" PRIu64, i ? "," : "", cp.per_pos_accepted[i]);
+            }
+            std::fprintf(fp, "],\"moe_prompt_delta\":");
+            chonk_write_moe_delta(fp, cp.moe_start, cp.moe_prompt_end);
+            std::fprintf(fp, ",\"moe_decode_delta\":");
+            chonk_write_moe_delta(fp, cp.decode_started ? cp.moe_prompt_end : cp.moe_start, moe_end);
+            std::fprintf(fp, ",\"cuda_decode_delta\":");
+            chonk_write_cuda_delta(fp, cp.decode_started ? cp.cuda_prompt_end : cp.cuda_start, cuda_end);
+            std::fprintf(fp, ",\"fill_summary\":");
+            chonk_write_fill_summary(fp, fills, fill_overflows);
+            std::fprintf(fp, "}\n");
+            std::fflush(fp);
+            cp.active = false;
+        }
 
         queue_results.send(std::move(res));
     }
@@ -3094,7 +3663,14 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    // A no-reuse request should take an empty/LRU slot, not evict its best prefix match.
+                    const bool cold = params_base.chonk_batch_1k && task.type == SERVER_TASK_TYPE_COMPLETION &&
+                                      !task.params.cache_prompt && task.id_slot == -1;
+                    auto sched = slot_sched;
+                    if (cold) {
+                        sched.slot_prompt_similarity = 0.0f;
+                    }
+                    const auto plan = sched.select(get_slot_infos(), task, get_task_lora(task), cold ? nullptr : prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3623,6 +4199,26 @@ private:
         }
 #endif
 
+        // Wait only for a partial idle-start cohort. Never sleep over active work.
+        if (params_base.chonk_coalesce_ms > 0 && slots.size() > 1 && !mctx) {
+            size_t started = 0;
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                if (slot.state != SLOT_STATE_STARTED || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        slot.task->is_parent() || slot.task->is_child()) {
+                    started = 0;
+                    break;
+                }
+                ++started;
+            }
+            if (started && started < slots.size() &&
+                    queue_tasks.coalesce_completions(params_base.chonk_coalesce_ms, slots.size() - started)) {
+                return;
+            }
+        }
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -3876,6 +4472,7 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                common_suffix_shift(spec.get(), slot.id);
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -3926,14 +4523,20 @@ private:
             }
 
             generating.push_back(&slot);
+        });
 
+        const bool priority = params_base.chonk_decode_priority && !mctx;
+        const bool bypass = server_chonk::bypass(priority, (int) generating.size(), params_base.chonk_draft_cutoff);
+        iterate(generating, [&](server_slot & slot) {
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // A pending checkpoint replay contains accepted tokens. Let it drain.
+                int n_draft_max = bypass ? 0 : slot.get_n_draft_max();
+                n_draft_max = chonk_multiuser_draft_cap(params_base.n_parallel, n_draft_max);
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3958,7 +4561,8 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        const bool direct = params_base.speculative.suffix_hybrid;
+                        if (!direct) slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3967,13 +4571,27 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ direct ? &slot.prompt.tokens.get_tokens() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
 
+                        if (params_base.speculative.chonk_tree && slot.id == 0 && ctx_dft &&
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                llama_get_ctx_other(ctx_dft) != ctx_tgt && slot.lora.empty() &&
+                                slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                slot.task->params.sampling.temp == 0 && !spec_reject &&
+                                int64_t(slot.prompt.tokens.pos_next()) + 4 <= slot.n_ctx &&
+                                llama_chonk_verify_w4(ctx_tgt, nullptr) == 0) {
+                            const llama_sampler * bias = nullptr;
+                            if (chonk_tree::eligible(params_base.n_parallel, bypass, slot.spec_is_replay,
+                                    common_sampler_is_argmax(slot.smpl.get(), &bias), n_draft_max, llama_n_rs_seq(ctx_tgt))) {
+                                common_speculative_get_draft_params(spec.get(), slot.id).tree_margin = tree_margin;
+                            }
+                        }
                         drafting.push_back(&slot);
                     }
                 }
@@ -3982,9 +4600,40 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const bool prof_on = llama_chonk_profile_enabled();
+            const int64_t t_d0 = prof_on ? ggml_time_us() : 0;
+            if (prof_on) {
+                for (auto * s : drafting) {
+                    if (s->chonk_prof.active && s->chonk_prof.decode_started) {
+                        if (s->chonk_prof.t_last_round_end_us > 0) {
+                            s->chonk_prof.t_round_host_gap_us += std::max<int64_t>(0, t_d0 - s->chonk_prof.t_last_round_end_us);
+                        }
+                        s->chonk_prof.round_root_pos  = s->prompt.tokens.pos_next();
+                        s->chonk_prof.round_has_draft = true;
+                        common_speculative_profile_reset(spec.get(), s->id);
+                    }
+                }
+            }
+            const bool spmoe_epoch_active = llama_chonk_spmoe_enabled() && drafting.size() == 1;
+            if (spmoe_epoch_active) {
+                llama_chonk_spmoe_epoch_open(ctx_tgt, drafting[0]->id);
+            }
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (prof_on) {
+                const int64_t dt_d = ggml_time_us() - t_d0;
+                for (auto * s : drafting) {
+                    if (s->chonk_prof.active && s->chonk_prof.decode_started) {
+                        s->chonk_prof.t_round_draft_us += dt_d;
+                        if (!common_speculative_profile_get_round(spec.get(), s->id, &s->chonk_prof.round_spec) || s->spec_draft.empty()) {
+                            if (s->chonk_prof.round_spec.source.empty()) {
+                                s->chonk_prof.round_spec.source = "plain";
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // make checkpoints if needed
@@ -3992,7 +4641,15 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
-            slot.stats.n_draft_tokens += draft.size();
+            if (params_base.speculative.chonk_tree && draft.size() == 2 && slot.spec_draft_q.empty()) {
+                const auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+                if (dp.tree_margin >= 0 && dp.sibling >= 0 && dp.sibling < llama_vocab_n_tokens(vocab) &&
+                        dp.sibling != draft[0] && !llama_vocab_is_eog(vocab, dp.sibling) &&
+                        !llama_vocab_is_eog(vocab, draft[0]) && !llama_vocab_is_eog(vocab, draft[1])) {
+                    batch.sibling = dp.sibling;
+                }
+            }
+            slot.stats.n_draft_tokens += draft.size() + (batch.sibling >= 0);
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4016,12 +4673,15 @@ private:
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
                 if (use_ckpt_tgt) {
-                    //const int64_t t_start = ggml_time_us();
+                    const bool prof_on = llama_chonk_profile_enabled();
+                    const int64_t t_ck0 = prof_on ? ggml_time_us() : 0;
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
-                    //const int64_t t_total = ggml_time_us() - t_start;
-                    //printf("checkpoint total: %f ms\n", t_total / 1000.0);
+                    if (prof_on && slot.chonk_prof.active && slot.chonk_prof.decode_started) {
+                        slot.chonk_prof.n_ckpt_saves++;
+                        slot.chonk_prof.t_round_ckpt_us += ggml_time_us() - t_ck0;
+                    }
 
                     SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
                             ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
@@ -4030,7 +4690,12 @@ private:
                 }
 
                 if (use_ckpt_dft) {
+                    const bool prof_on = llama_chonk_profile_enabled();
+                    const int64_t t_ck0 = prof_on ? ggml_time_us() : 0;
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    if (prof_on && slot.chonk_prof.active && slot.chonk_prof.decode_started) {
+                        slot.chonk_prof.t_round_ckpt_us += ggml_time_us() - t_ck0;
+                    }
                 }
             }
         });
@@ -4047,12 +4712,42 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        const int decode_rows = batch.size();
+        int limit = n_batch;
+        int pending = 0;
+        int64_t total = 0;
+        int starts = 0;
+        auto need = [](const server_slot & s) {
+            const int done = s.state == SLOT_STATE_STARTED ? 0 : s.prompt.n_tokens();
+            return std::max(1, (int) s.task->n_tokens() - done);
+        };
+        bool pack = priority && params_base.cont_batching;
+        if (pack) {
+            for (auto & s : slots) {
+                if (!s.is_processing()) {
+                    continue;
+                }
+                if (s.task->type != SERVER_TASK_TYPE_COMPLETION || s.task->is_parent() || s.task->is_child() ||
+                        !s.can_split() || !s.lora.empty() || s.audio_stream || !s.inp_embd.empty()) {
+                    pack = false;
+                    break;
+                }
+                if (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    ++pending;
+                    total += need(s);
+                }
+            }
+        }
+        if (pack && decode_rows > 0) {
+            limit = std::min(n_batch, decode_rows + 128);
+        }
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= limit) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4079,6 +4774,14 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    starts += slot.state == SLOT_STATE_STARTED;
+                    int end_row = limit;
+                    if (pack) {
+                        const int remaining = need(slot);
+                        end_row = batch.size() + server_chonk::share(limit - batch.size(), pending, total, remaining);
+                        --pending;
+                        total -= remaining;
+                    }
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
@@ -4087,6 +4790,15 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+                        if (llama_chonk_profile_enabled()) {
+                            slot.chonk_prof = {};
+                            slot.chonk_prof.active = true;
+                            slot.chonk_prof.req_id = chonk_profile_next_req_id();
+                            slot.chonk_prof.t_req_start_us = ggml_time_us();
+                            (void) llama_chonk_profile_drain_fills(ctx_tgt, nullptr, 0, nullptr);
+                            llama_chonk_profile_snapshot_moe(ctx_tgt, &slot.chonk_prof.moe_start);
+                            llama_chonk_profile_snapshot_cuda(ctx_tgt, &slot.chonk_prof.cuda_start);
+                        }
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4511,8 +5223,13 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    const int before_tail = slot.task->n_tokens() - slot.prompt.n_tokens() - 4;
+                    const bool wide_prompt = do_checkpoint && n_tokens_prev == 0 && before_tail >= 8192 &&
+                            before_tail <= end_row && !input_tokens.has_mtmd && !slot.need_embd() && slot.lora.empty() &&
+                            llama_chonk_superbatch_width(ctx_tgt) > 0;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < end_row) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4558,25 +5275,10 @@ private:
                             }
                         }
 
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
-                                    break;
-                                }
-                            }
-                            if (should_break) {
-                                break;
-                            }
+                        // Keep the four-token checkpoint, but avoid a separate expert sweep for wide prompts.
+                        if (do_checkpoint && chonk_pp::checkpoint_at(slot.task->n_tokens() - slot.prompt.n_tokens(),
+                                n_batch, n_ubatch, wide_prompt)) {
+                            break;
                         }
                     }
 
@@ -4646,6 +5348,14 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+        if (params_base.chonk_decode_priority || params_base.chonk_coalesce_ms > 0) {
+            const int active = (int) std::count_if(slots.begin(), slots.end(), [](const server_slot & s) {
+                return s.is_processing();
+            });
+            SRV_INF("chonk_wave active_slots=%d coalesced_prompts=%d decode_toks=%d prefill_toks=%d "
+                    "active_decode=%zu draft_bypass=%d packed=%d\n",
+                    active, starts, decode_rows, batch.size() - decode_rows, generating.size(), (int) bypass, (int) pack);
         }
     }
 
@@ -4747,11 +5457,53 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        const bool prof_on = llama_chonk_profile_enabled();
+        const int64_t t_dec_entry = prof_on ? ggml_time_us() : 0;
+        int64_t dt_proc_us = 0, dt_sync_us = 0, dt_catchup_us = 0;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            const int64_t t0 = prof_on ? ggml_time_us() : 0;
+            llama_seq_id spmoe_seq = -1;
+            if (llama_chonk_spmoe_enabled() && batch.sibling < 0 && !batch.view.tokens.empty()) {
+                const llama_seq_id s0 = batch.view.tokens[0].seq_id;
+                bool single_seq = s0 >= 0;
+                for (const auto & tk : batch.view.tokens) {
+                    if (tk.seq_id != s0) {
+                        single_seq = false;
+                        break;
+                    }
+                }
+                if (single_seq) {
+                    spmoe_seq = s0;
+                    llama_chonk_spmoe_epoch_seal(ctx_tgt, spmoe_seq);
+                } else {
+                    llama_chonk_spmoe_epoch_close(ctx_tgt, -1, 0, false);
+                }
+            }
+            if (batch.sibling >= 0) {
+                if (off || batch.size() != 3 || batch.view.size() != 3) {
+                    ret = -1;
+                } else {
+                    batch.view.add(batch.sibling, batch.view.tokens[0].pos[0] + 3, 0, true);
+                    ret = llama_chonk_verify_w4(ctx_tgt, batch.view.get());
+                    batch.view.tokens.pop_back(); // MTP catch-up sees only root,A,AA
+                    if (ret > 0) ret = -1; // never retry a split tree
+                }
+            } else {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
+            if (ret != 0 && spmoe_seq >= 0) {
+                llama_chonk_spmoe_epoch_close(ctx_tgt, spmoe_seq, 0, true);
+            }
+            const int64_t t1 = prof_on ? ggml_time_us() : 0;
+            if (prof_on) {
+                dt_proc_us = t1 - t0;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+                if (prof_on) {
+                    dt_sync_us = ggml_time_us() - t1;
+                }
             }
         });
 
@@ -4813,15 +5565,56 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const int64_t t_c0 = prof_on ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (prof_on) {
+                dt_catchup_us = ggml_time_us() - t_c0;
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
+            }
+        }
+        if (prof_on) {
+            std::vector<int32_t> slot_rows(slots.size(), 0);
+            const int32_t v_sz = batch.view.size();
+            for (int32_t i = off; i < off + v_sz && i < batch.size(); ++i) {
+                const auto & tok = batch.tokens[i];
+                if (!tok.is_prompt && tok.id_slot >= 0 && (size_t) tok.id_slot < slot_rows.size()) {
+                    slot_rows[tok.id_slot]++;
+                }
+            }
+            for (size_t si = 0; si < slots.size(); ++si) {
+                if (slot_rows[si] <= 0) {
+                    continue;
+                }
+                auto & cp = slots[si].chonk_prof;
+                if (!cp.active || !cp.decode_started) {
+                    continue;
+                }
+                if (!cp.round_has_draft && cp.t_last_round_end_us > 0) {
+                    cp.t_round_host_gap_us += std::max<int64_t>(0, t_dec_entry - cp.t_last_round_end_us);
+                    cp.t_last_round_end_us = 0;
+                }
+                cp.round_n_rows       += slot_rows[si];
+                cp.t_round_target_us  += dt_proc_us;
+                cp.t_round_sync_us    += dt_sync_us;
+                cp.t_round_catchup_us += dt_catchup_us;
+                if (spec) {
+                    common_speculative_round_profile sp;
+                    if (common_speculative_profile_get_round(spec.get(), slots[si].id, &sp)) {
+                        cp.round_spec.n_catchup_rows     = sp.n_catchup_rows;
+                        cp.round_spec.n_catchup_forwards = sp.n_catchup_forwards;
+                        cp.round_spec.n_state_h2d_rows   = sp.n_state_h2d_rows;
+                        cp.round_spec.n_state_d2h_rows   = sp.n_state_d2h_rows;
+                        cp.round_spec.dev_rows           = sp.dev_rows;
+                    }
+                }
             }
         }
 
@@ -4930,10 +5723,13 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
+            const bool prof_on = llama_chonk_profile_enabled();
+            const int64_t t_v0 = prof_on ? ggml_time_us() : 0;
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+            const int64_t dt_v = prof_on ? (ggml_time_us() - t_v0) : 0;
 
             slot.i_batch = -1;
 
@@ -4948,6 +5744,80 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                if (prof_on && slot.chonk_prof.active && !slot.chonk_prof.decode_started) {
+                    auto & cp = slot.chonk_prof;
+                    std::vector<llama_chonk_fill_event> pfills(65536);
+                    uint64_t povf = 0;
+                    const size_t npf = llama_chonk_profile_drain_fills(ctx_tgt, pfills.data(), pfills.size(), &povf);
+                    pfills.resize(npf);
+                    cp.prompt_fill_count = npf;
+                    cp.prompt_fill_overflows = povf;
+                    for (const auto & e : pfills) {
+                        if (e.n_copied > 0) {
+                            cp.prompt_fill_bytes += e.bytes;
+                        }
+                    }
+                    llama_chonk_profile_snapshot_moe(ctx_tgt, &cp.moe_prompt_end);
+                    llama_chonk_profile_snapshot_cuda(ctx_tgt, &cp.cuda_prompt_end);
+                    cp.decode_started = true;
+                    cp.prompt_emitted = true;
+                    cp.t_prompt_done_us = t_now;
+                    cp.t_last_round_end_us = t_now;
+                    bool use_prefix = true;
+                    FILE * fp = chonk_profile_stream(use_prefix);
+                    chonk_emit_fill_events_line(fp, use_prefix, cp.req_id, slot.id, "prompt", pfills, povf);
+                    std::fprintf(fp,
+                            "%s{\"event\":\"prompt_done\",\"req_id\":%" PRIu64 ",\"slot_id\":%d"
+                            ",\"prompt_tokens\":%d,\"prompt_cached\":%d,\"t_prompt_ms\":%.4f"
+                            ",\"prompt_fill_count\":%" PRIu64 ",\"prompt_fill_bytes\":%" PRIu64
+                            ",\"prompt_fill_overflows\":%" PRIu64 "}\n",
+                            use_prefix ? "CHONK_PROFILE " : "", cp.req_id, slot.id,
+                            slot.task->n_tokens(), (int) slot.stats.n_prompt_cached, slot.stats.t_prompt_ms(),
+                            cp.prompt_fill_count, cp.prompt_fill_bytes, cp.prompt_fill_overflows);
+                    std::fflush(fp);
+                    cp.reset_round();
+                }
+            } else if (prof_on && slot.chonk_prof.active && slot.chonk_prof.decode_started) {
+                auto & cp = slot.chonk_prof;
+                const int32_t n_rows = cp.round_n_rows > 0 ? cp.round_n_rows : 1;
+                cp.n_rounds++;
+                cp.n_plain_rounds++;
+                cp.n_verify_rows       += (uint64_t) n_rows;
+                cp.n_catchup_rows      += (uint64_t) cp.round_spec.n_catchup_rows;
+                cp.n_catchup_forwards  += (uint64_t) cp.round_spec.n_catchup_forwards;
+                cp.n_draft_forwards    += (uint64_t) cp.round_spec.n_draft_forwards;
+                cp.n_state_h2d_rows    += (uint64_t) cp.round_spec.n_state_h2d_rows;
+                cp.n_state_d2h_rows    += (uint64_t) cp.round_spec.n_state_d2h_rows;
+                if (cp.round_spec.ngram_reset) {
+                    cp.n_ngram_resets++;
+                }
+                cp.t_draft_total_us    += cp.t_round_draft_us;
+                cp.t_target_total_us   += cp.t_round_target_us;
+                cp.t_sync_total_us     += cp.t_round_sync_us;
+                cp.t_verify_total_us   += dt_v;
+                cp.t_catchup_total_us  += cp.t_round_catchup_us;
+                cp.t_ckpt_total_us     += cp.t_round_ckpt_us;
+                cp.t_host_gap_total_us += cp.t_round_host_gap_us;
+                bool use_prefix = true;
+                FILE * fp = chonk_profile_stream(use_prefix);
+                std::fprintf(fp,
+                        "%s{\"event\":\"round\",\"req_id\":%" PRIu64 ",\"slot_id\":%d,\"round\":%" PRId64
+                        ",\"phase\":\"decode\",\"source\":\"plain\",\"root_pos\":%d,\"n_rows\":%d,\"replay_rows\":0"
+                        ",\"draft_raw\":0,\"draft_trunc\":0,\"accepted\":0,\"rollback\":0,\"ckpt_fallback\":0"
+                        ",\"ngram_reset\":%d,\"dev_rows\":%d"
+                        ",\"draft_ms\":%.4f,\"draft_forwards\":%d,\"target_ms\":%.4f,\"sync_ms\":%.4f"
+                        ",\"verify_ms\":%.4f,\"catchup_ms\":%.4f,\"catchup_rows\":%d,\"catchup_forwards\":%d"
+                        ",\"accept_ms\":0.0000,\"ckpt_ms\":%.4f,\"host_gap_ms\":%.4f"
+                        ",\"state_h2d_rows\":%d,\"state_d2h_rows\":%d}\n",
+                        use_prefix ? "CHONK_PROFILE " : "", cp.req_id, slot.id, cp.round_idx++,
+                        cp.round_root_pos, n_rows, cp.round_spec.ngram_reset ? 1 : 0, cp.round_spec.dev_rows ? 1 : 0,
+                        cp.t_round_draft_us / 1000.0, cp.round_spec.n_draft_forwards,
+                        cp.t_round_target_us / 1000.0, cp.t_round_sync_us / 1000.0, dt_v / 1000.0,
+                        cp.t_round_catchup_us / 1000.0, cp.round_spec.n_catchup_rows, cp.round_spec.n_catchup_forwards,
+                        cp.t_round_ckpt_us / 1000.0, cp.t_round_host_gap_us / 1000.0,
+                        cp.round_spec.n_state_h2d_rows, cp.round_spec.n_state_d2h_rows);
+                cp.reset_round();
+                cp.t_last_round_end_us = ggml_time_us();
             }
 
             slot.stats.update_gen_last();
@@ -4999,8 +5869,19 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
+                const bool prof_on = llama_chonk_profile_enabled();
+                const bool was_replay = slot.spec_is_replay;
+                const int64_t t_v0 = prof_on ? ggml_time_us() : 0;
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                const bool tree = batch.sibling >= 0;
+                if (tree) {
+                    accepted = chonk_tree::verify(slot.spec_draft[0], slot.spec_draft[1], batch.sibling,
+                            [&](int row) {
+                                const auto id = common_sampler_sample(slot.smpl.get(), ctx_tgt, row);
+                                common_sampler_accept(slot.smpl.get(), id, true);
+                                return id;
+                            });
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
@@ -5012,10 +5893,13 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+                const int64_t dt_v = prof_on ? (ggml_time_us() - t_v0) : 0;
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                const bool rescue = tree && accepted.front() == batch.sibling;
+                const size_t kept = rescue ? 0 : accepted.size() - 1;
+                const uint32_t n_rollback = uint32_t(n_draft + tree - kept);
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
@@ -5028,9 +5912,57 @@ private:
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
+                        if (prof_on && slot.chonk_prof.active && slot.chonk_prof.decode_started) {
+                            auto & cp = slot.chonk_prof;
+                            const int32_t n_rows = (int32_t) (n_draft + 1);
+                            const int32_t r_rows = (int32_t) accepted.size();
+                            const char * src_name = cp.round_spec.source.empty() ? "unknown" : cp.round_spec.source.c_str();
+                            cp.n_rounds++;
+                            cp.n_ckpt_fallbacks++;
+                            cp.n_rollback_rounds++;
+                            cp.n_rollback_tokens += n_rollback;
+                            cp.n_verify_rows     += (uint64_t) n_rows;
+                            cp.n_draft_forwards  += (uint64_t) cp.round_spec.n_draft_forwards;
+                            cp.n_catchup_rows    += (uint64_t) cp.round_spec.n_catchup_rows;
+                            cp.n_catchup_forwards += (uint64_t) cp.round_spec.n_catchup_forwards;
+                            cp.n_state_h2d_rows  += (uint64_t) cp.round_spec.n_state_h2d_rows;
+                            cp.n_state_d2h_rows  += (uint64_t) cp.round_spec.n_state_d2h_rows;
+                            cp.t_draft_total_us  += cp.t_round_draft_us;
+                            cp.t_target_total_us += cp.t_round_target_us;
+                            cp.t_sync_total_us   += cp.t_round_sync_us;
+                            cp.t_verify_total_us += dt_v;
+                            cp.t_catchup_total_us += cp.t_round_catchup_us;
+                            cp.t_ckpt_total_us   += cp.t_round_ckpt_us;
+                            cp.t_host_gap_total_us += cp.t_round_host_gap_us;
+                            bool use_prefix = true;
+                            FILE * fp = chonk_profile_stream(use_prefix);
+                            std::fprintf(fp,
+                                    "%s{\"event\":\"round\",\"req_id\":%" PRIu64 ",\"slot_id\":%d,\"round\":%" PRId64
+                                    ",\"phase\":\"decode\",\"source\":\"%s\",\"root_pos\":%d,\"n_rows\":%d,\"replay_rows\":%d"
+                                    ",\"draft_raw\":%d,\"draft_trunc\":%d,\"accepted\":%zu,\"rollback\":%u,\"ckpt_fallback\":1"
+                                    ",\"ngram_reset\":%d,\"dev_rows\":%d"
+                                    ",\"draft_ms\":%.4f,\"draft_forwards\":%d,\"target_ms\":%.4f,\"sync_ms\":%.4f"
+                                    ",\"verify_ms\":%.4f,\"catchup_ms\":%.4f,\"catchup_rows\":%d,\"catchup_forwards\":%d"
+                                    ",\"accept_ms\":0.0000,\"ckpt_ms\":%.4f,\"host_gap_ms\":%.4f"
+                                    ",\"state_h2d_rows\":%d,\"state_d2h_rows\":%d}\n",
+                                    use_prefix ? "CHONK_PROFILE " : "", cp.req_id, slot.id, cp.round_idx++,
+                                    src_name, cp.round_root_pos, n_rows, r_rows,
+                                    cp.round_spec.n_draft_raw, cp.round_spec.n_draft_trunc,
+                                    accepted.size() - 1, (unsigned) n_rollback,
+                                    cp.round_spec.ngram_reset ? 1 : 0, cp.round_spec.dev_rows ? 1 : 0,
+                                    cp.t_round_draft_us / 1000.0, cp.round_spec.n_draft_forwards,
+                                    cp.t_round_target_us / 1000.0, cp.t_round_sync_us / 1000.0, dt_v / 1000.0,
+                                    cp.t_round_catchup_us / 1000.0, cp.round_spec.n_catchup_rows, cp.round_spec.n_catchup_forwards,
+                                    cp.t_round_ckpt_us / 1000.0, cp.t_round_host_gap_us / 1000.0,
+                                    cp.round_spec.n_state_h2d_rows, cp.round_spec.n_state_d2h_rows);
+                            cp.reset_round();
+                            cp.t_last_round_end_us = ggml_time_us();
+                        }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
+                        // The next wave can bypass draft setup. Replay has no proposal distribution.
+                        slot.spec_draft_q.clear();
                         slot.spec_draft = std::move(accepted);
 
                         const auto & ckpt = slot.spec_ckpt;
@@ -5047,16 +5979,138 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (llama_chonk_spmoe_enabled()) {
+                            llama_chonk_spmoe_epoch_close(ctx_tgt, slot.id, 0, false);
+                        }
 
                         return;
                     }
                 }
 
                 if (trace > 0) {
-                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft + tree);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                const int64_t t_a0 = prof_on ? ggml_time_us() : 0;
+                common_speculative_accept(spec.get(), slot.id, kept);
+                if (llama_chonk_spmoe_enabled()) {
+                    llama_chonk_spmoe_epoch_close(ctx_tgt, slot.id, (int32_t) kept, false);
+                }
+                if (tree) {
+                    // One removal per context. Physical B and the last linear state are scratch.
+                    const llama_pos cut = batch.view.tokens[0].pos[0] + 1 + (int) kept;
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, cut, -1) ||
+                        !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, cut, -1)) {
+                        throw std::runtime_error("tree-mtp rollback failed");
+                    }
+                    if (rescue) {
+                        if (prof_on) {
+                            common_speculative_round_profile before;
+                            if (common_speculative_profile_get_round(spec.get(), slot.id, &before)) {
+                                slot.chonk_prof.round_spec.n_state_d2h_rows = before.n_state_d2h_rows;
+                            }
+                        }
+                        // The saved sampler is stateless apart from fixed biases under is_argmax.
+                        // Fail closed on a differing logical continuation before emitting either token.
+                        common_batch replay(ctx_tgt);
+                        replay.add(batch.sibling, cut, slot.id, true);
+                        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, replay.get()) != 0 ||
+                                !smpl_save || common_sampler_sample(smpl_save.get(), ctx_tgt, 0) != accepted.back() ||
+                                !common_speculative_process(spec.get(), replay)) {
+                            throw std::runtime_error("tree-mtp sibling replay failed");
+                        }
+                    }
+                    SLT_DBG(slot, "tree-mtp kept=%zu rescue=%d rollback=%u\n", kept, int(rescue), n_rollback);
+                }
+                const int64_t dt_a = prof_on ? (ggml_time_us() - t_a0) : 0;
+
+                if (prof_on && slot.chonk_prof.active && slot.chonk_prof.decode_started) {
+                    auto & cp = slot.chonk_prof;
+                    common_speculative_round_profile sp_after;
+                    if (common_speculative_profile_get_round(spec.get(), slot.id, &sp_after)) {
+                        if (rescue) {
+                            cp.round_spec.n_state_d2h_rows   += sp_after.n_state_d2h_rows;
+                            cp.round_spec.n_state_h2d_rows   += sp_after.n_state_h2d_rows;
+                            cp.round_spec.n_catchup_rows     += sp_after.n_catchup_rows;
+                            cp.round_spec.n_catchup_forwards += sp_after.n_catchup_forwards;
+                        } else {
+                            cp.round_spec.n_state_d2h_rows = sp_after.n_state_d2h_rows;
+                        }
+                        cp.round_spec.ngram_reset      = cp.round_spec.ngram_reset || sp_after.ngram_reset;
+                    }
+                    const int32_t n_rows = (int32_t) (n_draft + 1 + tree + rescue);
+                    if (rescue) cp.n_replay_rows++; // also included in V for row closure
+                    const size_t n_acc_raw = accepted.size() - 1;
+                    const char * src_name = was_replay ? "replay" : (cp.round_spec.source.empty() ? "unknown" : cp.round_spec.source.c_str());
+                    cp.n_rounds++;
+                    if (was_replay) {
+                        cp.n_replay_rounds++;
+                        cp.n_replay_rows += (uint64_t) n_rows;
+                    } else if (std::strcmp(src_name, "ngram-mod") == 0) {
+                        cp.n_ngram_rounds++;
+                    } else if (std::strcmp(src_name, "draft-mtp") == 0) {
+                        cp.n_mtp_rounds++;
+                    } else {
+                        cp.n_other_rounds++;
+                    }
+                    if (n_rollback > 0) {
+                        cp.n_rollback_rounds++;
+                        cp.n_rollback_tokens += n_rollback;
+                    }
+                    if (!was_replay) {
+                        if (cp.per_pos_proposed.size() < n_draft) {
+                            cp.per_pos_proposed.resize(n_draft, 0);
+                            cp.per_pos_accepted.resize(n_draft, 0);
+                        }
+                        if (tree) cp.per_pos_proposed[0]++; // B is a second depth-one candidate
+                        for (size_t i = 0; i < n_draft; ++i) {
+                            cp.per_pos_proposed[i]++;
+                            if (i < n_acc_raw) {
+                                cp.per_pos_accepted[i]++;
+                            }
+                        }
+                    }
+                    cp.n_verify_rows      += (uint64_t) n_rows;
+                    cp.n_draft_forwards   += (uint64_t) cp.round_spec.n_draft_forwards;
+                    cp.n_catchup_rows     += (uint64_t) cp.round_spec.n_catchup_rows;
+                    cp.n_catchup_forwards += (uint64_t) cp.round_spec.n_catchup_forwards;
+                    cp.n_state_h2d_rows   += (uint64_t) cp.round_spec.n_state_h2d_rows;
+                    cp.n_state_d2h_rows   += (uint64_t) cp.round_spec.n_state_d2h_rows;
+                    if (cp.round_spec.ngram_reset) {
+                        cp.n_ngram_resets++;
+                    }
+                    cp.t_draft_total_us    += cp.t_round_draft_us;
+                    cp.t_target_total_us   += cp.t_round_target_us;
+                    cp.t_sync_total_us     += cp.t_round_sync_us;
+                    cp.t_verify_total_us   += dt_v;
+                    cp.t_catchup_total_us  += cp.t_round_catchup_us;
+                    cp.t_accept_total_us   += dt_a;
+                    cp.t_ckpt_total_us     += cp.t_round_ckpt_us;
+                    cp.t_host_gap_total_us += cp.t_round_host_gap_us;
+                    bool use_prefix = true;
+                    FILE * fp = chonk_profile_stream(use_prefix);
+                    std::fprintf(fp,
+                            "%s{\"event\":\"round\",\"req_id\":%" PRIu64 ",\"slot_id\":%d,\"round\":%" PRId64
+                            ",\"phase\":\"decode\",\"source\":\"%s\",\"root_pos\":%d,\"n_rows\":%d,\"replay_rows\":%d"
+                            ",\"draft_raw\":%d,\"draft_trunc\":%d,\"accepted\":%zu,\"rollback\":%u,\"ckpt_fallback\":0"
+                            ",\"ngram_reset\":%d,\"dev_rows\":%d"
+                            ",\"draft_ms\":%.4f,\"draft_forwards\":%d,\"target_ms\":%.4f,\"sync_ms\":%.4f"
+                            ",\"verify_ms\":%.4f,\"catchup_ms\":%.4f,\"catchup_rows\":%d,\"catchup_forwards\":%d"
+                            ",\"accept_ms\":%.4f,\"ckpt_ms\":%.4f,\"host_gap_ms\":%.4f"
+                            ",\"state_h2d_rows\":%d,\"state_d2h_rows\":%d}\n",
+                            use_prefix ? "CHONK_PROFILE " : "", cp.req_id, slot.id, cp.round_idx++,
+                            src_name, cp.round_root_pos, n_rows, was_replay ? n_rows : int(rescue),
+                            cp.round_spec.n_draft_raw + tree, cp.round_spec.n_draft_trunc + tree,
+                            n_acc_raw, (unsigned) n_rollback,
+                            cp.round_spec.ngram_reset ? 1 : 0, cp.round_spec.dev_rows ? 1 : 0,
+                            cp.t_round_draft_us / 1000.0, cp.round_spec.n_draft_forwards,
+                            cp.t_round_target_us / 1000.0, cp.t_round_sync_us / 1000.0, dt_v / 1000.0,
+                            cp.t_round_catchup_us / 1000.0, cp.round_spec.n_catchup_rows, cp.round_spec.n_catchup_forwards,
+                            dt_a / 1000.0, cp.t_round_ckpt_us / 1000.0, cp.t_round_host_gap_us / 1000.0,
+                            cp.round_spec.n_state_h2d_rows, cp.round_spec.n_state_d2h_rows);
+                    cp.reset_round();
+                    cp.t_last_round_end_us = ggml_time_us();
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5090,7 +6144,9 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (batch.sibling < 0) {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
