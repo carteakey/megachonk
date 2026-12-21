@@ -11,6 +11,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mm-small-k.cuh"
 
 #if defined(CHONK_SM120A_MXFP4_TC) && CHONK_SM120A_MXFP4_TC
 #include "internal-ops.cuh"
@@ -474,6 +475,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ++prof.mm_cublas[ggml_cuda_graph_profile::width_bin(ne11)];
         }
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
+    // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
+    if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+        return false;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
