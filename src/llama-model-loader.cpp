@@ -1424,9 +1424,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // partial CUDA_Host pinning: redirect selected MoE layers' expert weights (and their scales via matmul_weight_bufts)
+        // out of pageable mmap CPU memory and into the device's pinned host buffer type
+        const bool is_partial_pin_expert =
+            partial_pin_buft != nullptr &&
+            tn.bid >= 0 &&
+            partial_pin_layers.count(tn.bid) > 0 &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS) &&
+            (tn.suffix == nullptr || strcmp(tn.suffix, "weight") == 0);
+        if (is_partial_pin_expert) {
+            ggml_backend_dev_t sel_dev = ggml_backend_buft_get_device(buft);
+            const bool on_cpu = sel_dev == nullptr ||
+                ggml_backend_dev_type(sel_dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                buft == ggml_backend_dev_host_buffer_type(sel_dev);
+            if (on_cpu) {
+                buft = partial_pin_buft;
+            }
+        }
+
+        // avoid using a host buffer when using mmap (unless opted into partial CUDA_Host pinning for this tensor)
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        const bool keep_partial_pin = partial_pin_buft != nullptr && buft == partial_pin_buft &&
+            tn.bid >= 0 && partial_pin_layers.count(tn.bid) > 0;
+        if (use_mmap && !keep_partial_pin && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1883,7 +1906,11 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        // genuinely pinned partial-pin tensors load via direct file read into CUDA_Host instead of faulting mmap pages;
+        // reverted tensors after cudaMallocHost failure have cur->buffer == nullptr and still map directly from mmap
+        const bool is_pinned_host = partial_pin_buft != nullptr && cur->buffer != nullptr &&
+            ggml_backend_buffer_get_type(cur->buffer) == partial_pin_buft;
+        const bool from_mapping = (use_mmap && !is_pinned_host) || lazy.has(cur);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);

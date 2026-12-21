@@ -1996,6 +1996,157 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
+    // optional RAM-safe partial CUDA_Host pinning of MoE expert layers under --load-mode auto
+    auto parse_moe_expert_layer = [&](const std::string & name, int32_t & out_il) -> bool {
+        if (name.rfind("blk.", 0) != 0) {
+            return false;
+        }
+        const size_t dot = name.find('.', 4);
+        if (dot == std::string::npos || dot == 4) {
+            return false;
+        }
+        int64_t il = 0;
+        for (size_t i = 4; i < dot; ++i) {
+            const char ch = name[i];
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+            il = il * 10 + (ch - '0');
+            if (il >= (int64_t) hparams.n_layer()) {
+                return false;
+            }
+        }
+        const std::string rest = name.substr(dot + 1);
+        if (rest == "ffn_gate_exps.weight" ||
+            rest == "ffn_up_exps.weight" ||
+            rest == "ffn_down_exps.weight" ||
+            rest == "ffn_gate_up_exps.weight" ||
+            rest == "ffn_gate_exps.scale" ||
+            rest == "ffn_up_exps.scale" ||
+            rest == "ffn_down_exps.scale" ||
+            rest == "ffn_gate_up_exps.scale" ||
+            rest == "ffn_gate_exps.input_scale" ||
+            rest == "ffn_up_exps.input_scale" ||
+            rest == "ffn_down_exps.input_scale" ||
+            rest == "ffn_gate_up_exps.input_scale") {
+            out_il = (int32_t) il;
+            return true;
+        }
+        return false;
+    };
+
+    if (ml.use_mmap && !ml.no_alloc && params.load_mode == LLAMA_LOAD_MODE_AUTO && !params.no_host && !devices.empty()) {
+        auto parse_env_nonneg = [](const char * name, bool & is_set, int64_t & out_val) -> bool {
+            is_set = false;
+            out_val = 0;
+            const char * env = getenv(name);
+            if (env == nullptr || *env == '\0') {
+                return true;
+            }
+            char * end = nullptr;
+            const long long val = std::strtoll(env, &end, 10);
+            if (end == env || *end != '\0' || val < 0) {
+                LLAMA_LOG_WARN("[chonk-partial-pin] ignoring invalid %s='%s'\n", name, env);
+                return false;
+            }
+            is_set = true;
+            out_val = (int64_t) val;
+            return true;
+        };
+
+        bool reserve_set = false;
+        int64_t reserve_mib = 0;
+        parse_env_nonneg("LLAMA_MOE_PIN_RESERVE_MIB", reserve_set, reserve_mib);
+
+        bool cap_set = false;
+        int64_t pin_layers_cap = 0;
+        parse_env_nonneg("LLAMA_MOE_PIN_LAYERS", cap_set, pin_layers_cap);
+
+        const bool active = (reserve_set && reserve_mib > 0) || (cap_set && pin_layers_cap > 0);
+        if (active) {
+            bool pin_back = false;
+            if (const char * order_env = getenv("LLAMA_MOE_PIN_ORDER"); order_env != nullptr && *order_env != '\0') {
+                if (strcmp(order_env, "back") == 0) {
+                    pin_back = true;
+                } else if (strcmp(order_env, "front") != 0) {
+                    LLAMA_LOG_WARN("[chonk-partial-pin] unknown LLAMA_MOE_PIN_ORDER='%s', defaulting to 'front'\n", order_env);
+                }
+            }
+
+            ggml_backend_buffer_type_t host_buft = nullptr;
+            for (const auto & dev : devices) {
+                ggml_backend_buffer_type_t candidate = ggml_backend_dev_host_buffer_type(dev.dev);
+                if (candidate != nullptr) {
+                    host_buft = candidate;
+                    break;
+                }
+            }
+
+            std::map<int32_t, size_t> layer_bytes;
+            for (const auto & [name, weight] : ml.weights_map) {
+                int32_t il = -1;
+                if (parse_moe_expert_layer(name, il)) {
+                    layer_bytes[il] += ggml_nbytes(weight.tensor);
+                }
+            }
+
+            if (host_buft != nullptr && !layer_bytes.empty()) {
+                std::vector<int32_t> ordered_layers;
+                ordered_layers.reserve(layer_bytes.size());
+                if (pin_back) {
+                    for (auto it = layer_bytes.rbegin(); it != layer_bytes.rend(); ++it) {
+                        ordered_layers.push_back(it->first);
+                    }
+                } else {
+                    for (const auto & [il, _] : layer_bytes) {
+                        ordered_layers.push_back(il);
+                    }
+                }
+
+                const size_t avail_bytes = llama_get_memory_available();
+                const size_t reserve_bytes = reserve_mib > 0 ? (size_t) reserve_mib * 1024 * 1024 : 0;
+                const size_t budget_bytes = avail_bytes > reserve_bytes ? avail_bytes - reserve_bytes : 0;
+                const size_t max_layers = cap_set ? (size_t) pin_layers_cap : ordered_layers.size();
+
+                size_t pinned_bytes = 0;
+                if (avail_bytes == 0) {
+                    LLAMA_LOG_WARN("[chonk-partial-pin] unable to read MemAvailable; keeping all %zu MoE layers on mmap\n",
+                        ordered_layers.size());
+                } else {
+                    for (int32_t il : ordered_layers) {
+                        if (ml.partial_pin_layers.size() >= max_layers) {
+                            break;
+                        }
+                        const size_t lb = layer_bytes.at(il);
+                        if (pinned_bytes + lb > budget_bytes) {
+                            break;
+                        }
+                        ml.partial_pin_layers.insert(il);
+                        ml.partial_pin_order.push_back(il);
+                        pinned_bytes += lb;
+                    }
+                }
+
+                if (!ml.partial_pin_layers.empty()) {
+                    ml.partial_pin_buft = host_buft;
+                }
+
+                LLAMA_LOG_INFO("[chonk-partial-pin] avail=%.1f MiB reserve=%.1f MiB order=%s cap=%s -> pinning %zu/%zu MoE layers (~%.1f MiB) into %s, keeping %zu mmap\n",
+                    avail_bytes / (1024.0 * 1024.0),
+                    reserve_bytes / (1024.0 * 1024.0),
+                    pin_back ? "back" : "front",
+                    cap_set ? format("%lld", (long long) pin_layers_cap).c_str() : "none",
+                    ml.partial_pin_layers.size(),
+                    ordered_layers.size(),
+                    pinned_bytes / (1024.0 * 1024.0),
+                    ggml_backend_buft_name(host_buft),
+                    ordered_layers.size() - ml.partial_pin_layers.size());
+            } else if (host_buft == nullptr) {
+                LLAMA_LOG_WARN("[chonk-partial-pin] no device host buffer type available; keeping all MoE layers on mmap\n");
+            }
+        }
+    }
+
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
     // create tensors for the weights
@@ -2071,8 +2222,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // simple heuristic to disable prefetch when it is (probably) not helpful
     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
     // defeating the purpose of prefetching in the first place
-    bool prefetch = true;
-    if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
+    // skip full-file MAP_POPULATE / MADV_WILLNEED when partial CUDA_Host pinning is active so pinned layers are not faulted into page cache first
+    bool prefetch = ml.partial_pin_layers.empty();
+    if (prefetch && ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
         size_t free, total;
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
@@ -2142,6 +2294,116 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
+        } else if (ml.partial_pin_buft != nullptr && buft == ml.partial_pin_buft && !ml.no_alloc) {
+            // Allocate each pinned MoE layer in its own CUDA_Host buffer and verify it did not silently fall back to pageable CPU.
+            // Any layer that fails (or falls back to CPU) and all remaining layers revert cleanly to zero-copy mmap.
+            std::map<int32_t, std::vector<ggml_tensor *>> by_layer;
+            std::vector<ggml_tensor *> ungrouped;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                int32_t il = -1;
+                if (parse_moe_expert_layer(ggml_get_name(t), il)) {
+                    by_layer[il].push_back(t);
+                } else {
+                    ungrouped.push_back(t);
+                }
+            }
+
+            std::vector<int32_t> alloc_order;
+            alloc_order.reserve(by_layer.size());
+            for (int32_t il : ml.partial_pin_order) {
+                if (by_layer.count(il) > 0) {
+                    alloc_order.push_back(il);
+                }
+            }
+            for (const auto & [il, _] : by_layer) {
+                if (std::find(alloc_order.begin(), alloc_order.end(), il) == alloc_order.end()) {
+                    alloc_order.push_back(il);
+                }
+            }
+
+            std::vector<ggml_tensor *> reverted_tensors = std::move(ungrouped);
+            size_t n_pinned_layers = 0;
+            size_t actual_pinned_bytes = 0;
+            bool pin_failed = false;
+
+            for (int32_t il : alloc_order) {
+                auto & ts = by_layer[il];
+                if (pin_failed) {
+                    reverted_tensors.insert(reverted_tensors.end(), ts.begin(), ts.end());
+                    continue;
+                }
+                ggml_backend_buffer_t layer_buf = ggml_backend_buft_alloc_buffer_n(buft, ts.data(), (int) ts.size());
+                bool all_pinned = layer_buf != nullptr;
+                if (all_pinned) {
+                    for (ggml_tensor * t : ts) {
+                        if (t->buffer == nullptr || ggml_backend_buffer_get_type(t->buffer) != buft) {
+                            all_pinned = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_pinned) {
+                    bufs.emplace_back(layer_buf);
+                    n_pinned_layers++;
+                    actual_pinned_bytes += ggml_backend_buffer_get_size(layer_buf);
+                } else {
+                    if (layer_buf != nullptr) {
+                        ggml_backend_buffer_free(layer_buf);
+                    }
+                    for (ggml_tensor * t : ts) {
+                        t->buffer = nullptr;
+                        t->data   = nullptr;
+                    }
+                    LLAMA_LOG_WARN("[chonk-partial-pin] %s allocation failed or fell back to pageable CPU at layer %d (%zu/%zu pinned, %.1f MiB); reverting remaining %zu layer(s) to mmap\n",
+                        ggml_backend_buft_name(buft), il, n_pinned_layers, alloc_order.size(),
+                        actual_pinned_bytes / (1024.0 * 1024.0), alloc_order.size() - n_pinned_layers);
+                    reverted_tensors.insert(reverted_tensors.end(), ts.begin(), ts.end());
+                    pin_failed = true;
+                }
+            }
+
+            if (!reverted_tensors.empty()) {
+                ggml_backend_dev_props cpu_props;
+                ggml_backend_dev_get_props(cpu_dev, &cpu_props);
+                if (!cpu_props.caps.buffer_from_host_ptr) {
+                    throw std::runtime_error("CPU backend does not support buffer_from_host_ptr for partial-pin mmap fallback");
+                }
+                std::map<uint32_t, std::vector<llama_model_loader::mapping_range>> fb_ranges;
+                size_t max_fb_size = 0;
+                for (ggml_tensor * t : reverted_tensors) {
+                    const auto * w = ml.get_weight(ggml_get_name(t));
+                    if (w == nullptr) {
+                        throw std::runtime_error(format("missing weight '%s' during partial-pin mmap fallback", ggml_get_name(t)));
+                    }
+                    t->buffer = nullptr;
+                    t->data   = nullptr;
+                    const size_t nbytes = ggml_nbytes(t);
+                    max_fb_size = std::max(max_fb_size, nbytes);
+                    fb_ranges[w->idx].push_back({ w->offs, w->offs + nbytes });
+                }
+                for (auto & [idx, ranges] : fb_ranges) {
+                    std::sort(ranges.begin(), ranges.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+                    std::vector<llama_model_loader::mapping_range> merged;
+                    for (const auto & r : ranges) {
+                        if (!merged.empty() && r.first <= merged.back().last) {
+                            merged.back().last = std::max(merged.back().last, r.last);
+                        } else {
+                            merged.push_back(r);
+                        }
+                    }
+                    void * addr = ml.mappings.at(idx)->addr();
+                    for (const auto & r : merged) {
+                        ggml_backend_buffer_t mb = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, (char *) addr + r.first, r.last - r.first, max_fb_size);
+                        if (mb == nullptr) {
+                            throw std::runtime_error("unable to allocate CPU mmap fallback buffer for partial-pin");
+                        }
+                        bufs.emplace_back(mb);
+                    }
+                }
+            }
+
+            LLAMA_LOG_INFO("[chonk-partial-pin] allocated %zu/%zu requested MoE layers (%.1f MiB) in %s\n",
+                n_pinned_layers, alloc_order.size(), actual_pinned_bytes / (1024.0 * 1024.0), ggml_backend_buft_name(buft));
         } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
