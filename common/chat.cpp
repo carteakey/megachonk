@@ -402,6 +402,11 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
     return params.supports_thinking;
 }
 
+bool common_chat_templates_support_tools_with_schema(const common_chat_templates * chat_templates) {
+    const auto & tmpl = chat_templates->template_tool_use ? *chat_templates->template_tool_use : *chat_templates->template_default;
+    return tmpl.params_init == common_chat_params_init_nemochonk && tmpl.source().find("[AVAILABLE_TOOLS]") != std::string::npos;
+}
+
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -1463,6 +1468,16 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         src.find("<|tools_prefix|>") != std::string::npos) {
         LOG_DBG("Using specialized template: Apertus 1.5\n");
         return common_chat_params_init_apertus_1_5;
+    }
+
+    // NemoChonk - opt-in with LLAMA_NEMOCHONK_PARSER=1, otherwise handled like Ministral 3 below.
+    // Mistral templates with [MODEL_SETTINGS] but other effort levels do not match.
+    const char * nemochonk_env = std::getenv("LLAMA_NEMOCHONK_PARSER");
+    if (nemochonk_env && std::string(nemochonk_env) == "1" &&
+        src.find("[MODEL_SETTINGS]") != std::string::npos && src.find("'low', 'high', 'max'") != std::string::npos &&
+        src.find("[CALL_ID]") == std::string::npos) {
+        LOG_DBG("Using specialized template: Mistral NemoChonk\n");
+        return common_chat_params_init_nemochonk;
     }
 
     // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser

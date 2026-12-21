@@ -496,6 +496,9 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
 
+// whether one request may carry both tools and a JSON schema
+bool common_chat_templates_support_tools_with_schema(const common_chat_templates * chat_templates);
+
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json & messages);
 
