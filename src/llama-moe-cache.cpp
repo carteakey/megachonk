@@ -1686,6 +1686,25 @@ static inline void moe_cold_cpu_relax() {
 #endif
 }
 
+// Waiting for the next request: spin while tokens are being written, then back off, so that an idle server does not keep its cold workers at 100% CPU.
+// idle_since is 0 at the start of a wait. The first request after a pause starts up to 2 ms later.
+static void moe_cold_idle_wait(int64_t & spins, const int64_t spin_iters, int64_t & idle_since) {
+    if (++spins < spin_iters) {
+        moe_cold_cpu_relax();
+        return;
+    }
+    const int64_t now = ggml_time_us();
+    if (idle_since == 0) {
+        idle_since = now;
+    }
+    const int64_t idle_us = now - idle_since;
+    if (idle_us < 20*1000) {
+        std::this_thread::yield();
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(idle_us < 1000*1000 ? 200 : 2000));
+    }
+}
+
 // Enumerate one logical CPU per distinct physical core (avoiding SMT sibling contention), leaving 2 CPUs free.
 static std::vector<int> moe_cold_pick_physical_cpus(int max_workers) {
     const int hw = (int) std::thread::hardware_concurrency();
@@ -4001,6 +4020,7 @@ struct llama_moe_cache::impl {
             if (worker_idx == 0) {
                 auto * ctrl = (moe_cache_cold_ctrl *) hp.base;
                 int64_t spins = 0;
+                int64_t idle_since = 0;
                 for (;;) {
                     if (hp.cold_stop.load(std::memory_order_relaxed)) {
                         return;
@@ -4010,11 +4030,7 @@ struct llama_moe_cache::impl {
                         seq = rseq;
                         break;
                     }
-                    if (++spins < spin_iters) {
-                        moe_cold_cpu_relax();
-                    } else {
-                        std::this_thread::yield();
-                    }
+                    moe_cold_idle_wait(spins, spin_iters, idle_since);
                 }
 
                 // Coordinator: pack distinct cold experts and quantize only active input tokens
@@ -4143,6 +4159,7 @@ struct llama_moe_cache::impl {
                 hp.job_epoch.store(seq, std::memory_order_release);
             } else {
                 int64_t spins = 0;
+                int64_t idle_since = 0;
                 for (;;) {
                     if (hp.cold_stop.load(std::memory_order_relaxed)) {
                         return;
@@ -4152,11 +4169,7 @@ struct llama_moe_cache::impl {
                         seq = ep;
                         break;
                     }
-                    if (++spins < spin_iters) {
-                        moe_cold_cpu_relax();
-                    } else {
-                        std::this_thread::yield();
-                    }
+                    moe_cold_idle_wait(spins, spin_iters, idle_since);
                 }
             }
 
