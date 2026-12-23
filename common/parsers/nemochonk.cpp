@@ -63,6 +63,11 @@ common_chat_params common_chat_params_init_nemochonk(const common_chat_template 
         "[ARGS]",
     };
 
+    // lets llama-server save a checkpoint right before a user message (llama.cpp#35511)
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_USER, "[INST]" },
+    };
+
     // the template embedded in the GGUF cannot turn thinking off, close an empty block for it
     if (thinking_off && inputs.add_generation_prompt && !string_ends_with(data.prompt.str(), NEMOCHONK_NO_THINK)) {
         data.prompt.append(NEMOCHONK_NO_THINK);
