@@ -5479,7 +5479,12 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // a split costs one more expert sweep, so skip it when it would save little (see also llama.cpp#35473)
+                            constexpr int n_split_min = 1024;
+                            const auto n_since_last = pos - (checkpoints.empty() ? 0 : checkpoints.back()->n_tokens);
+
+                            if (n_since_last >= n_split_min &&
+                                    (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
