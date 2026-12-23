@@ -1888,7 +1888,7 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
     // only the hyper-connection graphs have an attention input that differs from the layer input
-    if (value && model.arch != LLM_ARCH_QWEN4EXP) {
+    if (value && model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_NEMOCHONK) {
         return false;
     }
 
