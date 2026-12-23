@@ -169,6 +169,9 @@ if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
 
+# v2_c3: the target greedy argmax gate, CPU only (runs on Windows shared builds too)
+llama_build_and_test(test-target-greedy-argmax.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
+
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
 set(LLAMA_CONTEXT_TEST_SRC
     test-llama-context.cpp
@@ -183,6 +186,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+    llama_build_and_test(test-tekken-num3.cpp LABEL behavior LINK llama)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
@@ -446,7 +450,54 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+    llama_build_and_test(test-cuda-graph-cache.cpp LABEL main LINK ggml)
 endif()
+
+# chonk: three grouped suites, see the usage comment in each file. The extra tests run one suite in its own process
+# because the code under test caches its environment.
+llama_build_and_test(test-chonk-core.cpp LABEL main) # llama-common for the argument parser
+llama_build_and_test(test-chonk-prefill.cpp LABEL main LINK ggml)
+if (NOT LLAMA_USE_SYSTEM_GGML)
+    foreach(name IN ITEMS core prefill)
+        target_compile_definitions(test-chonk-${name} PRIVATE CHONK_TEST_INTERNALS)
+        target_include_directories(test-chonk-${name} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    endforeach()
+    if (NOT BUILD_SHARED_LIBS)
+        target_compile_definitions(test-chonk-core PRIVATE LLAMA_TEST_MOE_INPUTS)
+    endif()
+endif()
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    target_compile_definitions(test-chonk-prefill PRIVATE CHONK_TEST_CPU)
+endif()
+
+set(CHONK_PREFILL_ENV
+    "CHONK_PP_SUPERBATCH_MAX=" "CHONK_SM120_MXFP4_W4A4=" "CHONK_SM120_MXFP4_W4A4_PREFILL_MIN="
+    "CHONK_PREFILL_Q8_INT8_TC=0" "CHONK_PREFILL_Q8_MXFP8_TC=0")
+set_tests_properties(test-chonk-prefill PROPERTIES ENVIRONMENT "${CHONK_PREFILL_ENV}")
+function(chonk_prefill_mode name env)
+    llama_test(test-chonk-prefill NAME test-chonk-prefill-${name} ARGS --only ${ARGN})
+    # the last value of a variable wins
+    set_tests_properties(test-chonk-prefill-${name} PROPERTIES ENVIRONMENT "${CHONK_PREFILL_ENV};${env}")
+endfunction()
+chonk_prefill_mode(q8-int8 "CHONK_PREFILL_Q8_INT8_TC=1" q8-prefill int8)
+chonk_prefill_mode(q8-mx   "CHONK_PREFILL_Q8_MXFP8_TC=1" q8-prefill mx)
+if (NOT LLAMA_USE_SYSTEM_GGML)
+    chonk_prefill_mode(pp32k-threshold "CHONK_SM120_MXFP4_W4A4_PREFILL_MIN=64" pp32k-parity --prefill)
+    chonk_prefill_mode(pp32k-global    "CHONK_SM120_MXFP4_W4A4=1" pp32k-parity --w4a4)
+endif()
+
+# The target lives in ggml/src/ggml-cuda, where the CUDA language is enabled.
+if (TARGET test-chonk-cuda)
+    llama_test(test-chonk-cuda NAME test-chonk-cuda-indexer ARGS --only indexer)
+    llama_test(test-chonk-cuda NAME test-chonk-cuda-mxfp8 ARGS --only mxfp8)
+    foreach(mode exact tf32 bf16)
+        llama_test(test-chonk-cuda NAME test-chonk-cuda-gdp3-${mode} ARGS --only gdp3 ${mode})
+    endforeach()
+    set_tests_properties(test-chonk-cuda-indexer test-chonk-cuda-mxfp8
+        test-chonk-cuda-gdp3-exact test-chonk-cuda-gdp3-tf32 test-chonk-cuda-gdp3-bf16 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+llama_build_and_test(test-draft-fit.cpp LABEL main) # llama-common for the fit
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

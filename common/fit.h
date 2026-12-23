@@ -25,6 +25,26 @@ struct common_fit_extra_model {
     bool shares_compute;
 };
 
+// the main model of a draft whose context needs one as its ctx_other to be created: a draft that borrows the embeddings,
+// the output matrix or the KV cache of its target (Gemma4Assistant, EAGLE3, DFlash without its own token_embd/output)
+struct common_fit_target {
+    const std::vector<std::string> & paths_model;
+    const llama_model_params       & mparams;
+    const llama_context_params     & cparams;
+};
+
+// what to reserve for a draft model that cannot be measured
+//   - draft_file_bytes: the size of all the splits of the model, files that do not exist count as 0
+//   - draft_uses_device: whether the model may put layers on dev, false for a model that is kept in the CPU or on other devices
+//   - draft_reserve: the reservation per device of devs. How the layers would be split is not known, so each device that the
+//     draft may use reserves all of them. This covers the weights only, the context and the compute buffers do not have a size yet
+size_t common_fit_draft_file_bytes(const std::vector<std::string> & paths_model);
+bool   common_fit_draft_uses_device(const llama_model_params & mparams, ggml_backend_dev_t dev);
+std::vector<size_t> common_fit_draft_reserve(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params & mparams,
+    const std::vector<ggml_backend_dev_t> & devs);
+
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
@@ -105,6 +125,7 @@ struct common_device_memory_data {
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
 // Load a model + context with no_alloc and return the per-device memory breakdown.
+// target: for a draft model, used if the context cannot be created without a ctx_other. nullptr if there is none
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -114,4 +135,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level);
+                     ggml_log_level   log_level,
+            const common_fit_target * target = nullptr);

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "moe-shared.h"
 
 std::unique_ptr<llm_graph_context> llama_model_nemotron_h_moe::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
@@ -94,13 +95,11 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
         ggml_tensor * router_logits = build_lora_mm(layer.ffn_gate_inp, cur);
         cb(router_logits, "mtp_ffn_moe_logits", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp,   NULL,
-                NULL,                 NULL,
-                layer.ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "mtp_ffn_shexp", il);
+        llm_shared_ffn shared{*this, layer, cur, LLM_FFN_RELU_SQR, il, "mtp_ffn_shexp"};
+        auto after_lookup = shared.after_lookup();
+        if (!after_lookup) {
+            shared.get(); // Keep the original order before latent_down.
+        }
 
         if (layer.ffn_latent_down) {
             cur = build_lora_mm(layer.ffn_latent_down, cur);
@@ -118,14 +117,15 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
                 hparams.expert_weights_scale,
                 LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
                 il,
-                router_logits);
+                router_logits,
+                nullptr, nullptr, nullptr, 1e-5f, after_lookup);
         cb(moe_out, "mtp_ffn_moe_out", il);
 
         if (layer.ffn_latent_up) {
             moe_out = build_lora_mm(layer.ffn_latent_up, moe_out);
         }
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        cur = ggml_add(ctx0, moe_out, shared.get());
         cb(cur, "mtp_ffn_out", il);
     }
 

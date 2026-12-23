@@ -1,4 +1,5 @@
 #include "models.h"
+#include "moe-shared.h"
 
 #include <algorithm> // std::max
 
@@ -301,6 +302,7 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
         ggml_tensor * router_logits = build_lora_mm(model.layers[il].ffn_gate_inp, cur);
         cb(router_logits, "ffn_moe_logits", il);
 
+        llm_shared_ffn shared{*this, model.layers[il], inp_emb, LLM_FFN_RELU_SQR, il, "ffn_shexp"};
         ggml_tensor * moe_out =
             build_moe_ffn(inp_latent,
                     model.layers[il].ffn_gate_inp,
@@ -313,20 +315,15 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
                     il,
-                    router_logits);
+                    router_logits,
+                    nullptr, nullptr, nullptr, 1e-5f, shared.after_lookup());
         cb(moe_out, "ffn_moe_out", il);
 
         if (model.layers[il].ffn_latent_up) {
             moe_out = build_lora_mm(model.layers[il].ffn_latent_up, moe_out);
         }
 
-        ggml_tensor * ffn_shexp = build_ffn(inp_emb,
-                    model.layers[il].ffn_up_shexp,   NULL,
-                    NULL /* no gate */           ,   NULL,
-                    model.layers[il].ffn_down_shexp, NULL,
-                    NULL,
-                    LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        ggml_tensor * ffn_shexp = shared.get();
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

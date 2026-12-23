@@ -3,6 +3,7 @@
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
+#include "chonk-prefill.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -448,6 +449,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     GGML_ASSERT(logits->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    chonk_timing::scope timer(chonk_timing::topk, ctx.stream());
 
     const int n_experts = logits->ne[0];
     const int n_rows    = logits->ne[1];

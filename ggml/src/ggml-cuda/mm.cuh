@@ -2,6 +2,11 @@
 
 #include "common-context.cuh"
 
+#if defined(CHONK_SM120A_MXFP4_TC) && CHONK_SM120A_MXFP4_TC
+bool ggml_cuda_sm120a_mxfp4_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * down,
+                                  bool softcap, float scale_in, float scale_out);
+#endif
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;
@@ -29,7 +34,44 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    uint32_t shared_stride_row_x = 0;
+    ggml_type shared_type = GGML_TYPE_COUNT;
+    const void * moe_compact_entries = nullptr;
+    uint32_t moe_compact_max_entries = 0;
 };
+
+static inline bool ggml_cuda_shared_expert_mixed_supported(ggml_type routed_type, ggml_type shared_type) {
+    if (routed_type == shared_type) {
+        return true;
+    }
+    if (!chonk_nova_flag_mixed_shexp()) {
+        return false;
+    }
+    if (shared_type == GGML_TYPE_Q8_0) {
+        switch (routed_type) {
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (shared_type == GGML_TYPE_Q5_K) {
+        switch (routed_type) {
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
@@ -56,7 +98,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
-ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
+ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc, int64_t tokens = 0);
 
 // Whether MMQ takes this src1 precision request: UNDEFINED, Q8 or Q4 after the GGML_CUDA_MMQ_PREC override.
 bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);

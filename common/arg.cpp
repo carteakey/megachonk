@@ -99,14 +99,23 @@ bool common_arg::is_exclude(enum llama_example ex) {
     return excludes.find(ex) != excludes.end();
 }
 
+// for compatibility, we need to check LLAMA_ARG_NO_ env as well
+// a variable without the LLAMA_ARG_ prefix has no negated name, its own value must not read as a negation
+static std::string neg_env_name(const char * env) {
+    std::string neg_env = env;
+    string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
+    return neg_env != env ? neg_env : "";
+}
+
+static bool has_neg_env(const char * env) {
+    const std::string neg_env = neg_env_name(env);
+    return !neg_env.empty() && std::getenv(neg_env.c_str());
+}
+
 bool common_arg::get_value_from_env(std::string & output) const {
     if (env == nullptr) return false;
     if (!args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
-        std::string neg_env = env;
-        string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
+        if (has_neg_env(env)) {
             output = "0"; // falsey
             return true;
         }
@@ -120,13 +129,8 @@ bool common_arg::get_value_from_env(std::string & output) const {
 }
 
 bool common_arg::has_value_from_env() const {
-    if (env != nullptr && !args_neg.empty()) {
-        // for compatibility, we need to check LLAMA_ARG_NO_ env as well
-        std::string neg_env = env;
-        string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
-            return true;
-        }
+    if (env != nullptr && !args_neg.empty() && has_neg_env(env)) {
+        return true;
     }
     return env != nullptr && std::getenv(env);
 }
@@ -214,9 +218,10 @@ std::vector<std::string> common_arg::get_env() const {
     }
     if (!args_neg.empty() && env) {
         // for compatibility, we need to add LLAMA_ARG_NO_ variant
-        std::string neg_env = env;
-        string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        const std::string neg_env = neg_env_name(env);
+        if (!neg_env.empty()) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -2588,6 +2593,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
+        {"--profile"}, "NAME",
+        "batch-1k: target-only text serving, continuous batching, 4 ms idle admission and decode priority",
+        [](common_params & params, const std::string & value) {
+            if (value != "batch-1k") {
+                throw std::invalid_argument("expected batch-1k");
+            }
+            params.chonk_batch_1k = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-batch-coalesce-ms"}, "N",
+        "idle completion admission window in ms (0-50, default 0 or 4 with batch-1k)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 50) {
+                throw std::invalid_argument("expected 0-50 ms");
+            }
+            params.chonk_coalesce_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-decode-priority"},
+        "pack text prompts proportionally, cap mixed prefill and suppress new drafts at load",
+        [](common_params & params) {
+            params.chonk_decode_priority = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-multi-slot"},
+        {"--no-chonk-multi-slot"},
+        "merge concurrent decode slots into one MoE ubatch (default: on; env LLAMA_CHONK_MULTI_SLOT=0 disables)",
+        [](common_params & params, bool value) {
+            params.chonk_multi_slot = value;
+        }
+    ).set_env("LLAMA_CHONK_MULTI_SLOT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-suffix-hybrid"},
+        "prompt suffix first, optional single-slot draft fallback (default off)",
+        [](common_params & params) { params.speculative.suffix_hybrid = true; }
+    ).set_env("CHONK_SUFFIX_HYBRID").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--ludicrous"},
+        "prune cold MoE misses below 8% of selected weight (Mean KLD <=0.0100; CHONK_COLD_TAIL_THRESH overrides, default off)",
+        [](common_params &) {
+            if (!std::getenv("CHONK_COLD_TAIL_THRESH")) {
+                common_set_env("CHONK_COLD_TAIL_THRESH", "0.08");
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--chonk-turbo"},
+        "enable the proven 0-ULP NemoChonk auto-profile (GDP3 compact, NOVA_ALL, MMQ_FEW_IQ, dual-bank stream, fused wide step). Shortcut overlap requires CHONK_SHORTCUT_OVERLAP=1",
+        [](common_params & params) {
+            params.chonk_turbo = true;
+            // the engine reads the variable and only accepts "1"
+            const std::string env = common_get_env("CHONK_TURBO");
+            if (env.empty()) {
+                common_set_env("CHONK_TURBO", "1");
+            } else if (env != "1") {
+                LOG_WRN("--chonk-turbo: CHONK_TURBO=%s is already set and is kept, the engine needs CHONK_TURBO=1\n", env.c_str());
+            }
+        }
+    ).set_env("CHONK_TURBO").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--chonk-bevy"},
+        "enable M115 Bevy 2-lane inter-request MoE wave scheduler metadata (default off)",
+        [](common_params & params) {
+            params.chonk_bevy = true;
+            LOG_WRN("%s", "--chonk-bevy is not implemented, it has no effect on the scheduling\n");
+        }
+    ).set_env("CHONK_BEVY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--chonk-draft-cutoff"}, "N",
+        "disable new drafts at N concurrent decoders with --chonk-decode-priority (default 8, EXSpec 9)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("expected a positive decoder count");
+            }
+            params.chonk_draft_cutoff = value;
+            params.chonk_draft_cutoff_explicit = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cb", "--cont-batching"},
         {"-nocb", "--no-cont-batching"},
         string_format("whether to enable continuous batching (a.k.a dynamic batching) (default: %s)", params.cont_batching ? "enabled" : "disabled"),
@@ -2626,6 +2713,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        "keep the multimodal projector weights in host memory and allocate its compute buffers only while "
+        "encoding: it runs on the GPU but holds no VRAM between images (default: disabled)",
+        [](common_params & params) {
+            params.mmproj_on_demand = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
@@ -4297,14 +4392,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+        string_format("neural draft limit (default: %d, single-stream greedy NemoChonk MTP: 5 plus suffix up to 7, explicit limit 0..6)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-rs-seq-max"}, "N",
+        string_format("decoupled recurrent rollback snapshot reserve for wide exact-match verification, 0=follow --spec-draft-n-max, max=63 (default: %d)", params.speculative.n_rs_seq_max),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 63) {
+                throw std::invalid_argument("spec-rs-seq-max must be between 0 and 63 inclusive");
+            }
+            params.speculative.n_rs_seq_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_RS_SEQ_MAX"));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

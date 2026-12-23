@@ -5,10 +5,12 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "chonk-runtime.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -37,6 +39,45 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
+
+    const char * opt = std::getenv("LLAMA_CHONK_ROLLBACK_STRIDE");
+    const char * concurrent = std::getenv("GGML_CUDA_GRAPH_OPT");
+    if (opt && chonk_strided_rollback_window(n_rs_seq) && (!concurrent || std::atoi(concurrent) != 1) && offload && !this->rs_replay &&
+            model.arch == LLM_ARCH_NEMOCHONK && hparams.ssm_gdp_compact_state && !hparams.ple_conv_state() &&
+            hparams.ssm_n_group == 24 && hparams.ssm_d_state == 128 && hparams.ssm_d_inner == 1536 &&
+            hparams.ssm_householder_count == 3 && hparams.ssm_d_conv == 4 &&
+            hparams.n_embd_r() == 50688 && hparams.n_embd_s() == 196608 &&
+            type_r == GGML_TYPE_F32 && type_s == GGML_TYPE_F32 &&
+            mem_size == 1 && n_seq_max == 1) {
+        for (int i = 0; i < n_layer; ++i) {
+            if (filter && !filter(i)) {
+                continue;
+            }
+            auto * dev = model.dev_layer(i);
+            if (!dev || (sparse_dev && dev != sparse_dev)) {
+                sparse_dev = nullptr;
+                break;
+            }
+            sparse_dev = dev;
+        }
+        if (sparse_dev) {
+            auto * reg = ggml_backend_dev_backend_reg(sparse_dev);
+            if (strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+                recover = reinterpret_cast<recover_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_gdp_recover_v1"));
+            }
+        }
+        if (recover) {
+            // 1 is the unchanged dense path. A stride covering the window saves the pre-seed state.
+            stride = !strcmp(opt, "8") ? 8 : !strcmp(opt, "16") ? 16 : !strcmp(opt, "32") ? 32 :
+                     !strcmp(opt, "48") ? 48 : !strcmp(opt, "64") ? 64 : 0;
+            stride = std::min(stride, (int) n_rs_seq + 1);
+        }
+    }
+    if (stride) {
+        conv_log.resize(n_layer);
+        update_log.resize(n_layer);
+        LLAMA_LOG_INFO("%s: sparse GDP W=%u stride=%d %s\n", __func__, n_rs_seq, stride, no_alloc ? "plan" : "live");
+    }
 
     cells.clear();
     cells.resize(mem_size);
@@ -111,8 +152,16 @@ llama_memory_recurrent::llama_memory_recurrent(
         const int64_t n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
-        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        const uint32_t anchors = stride ? (n_rs_seq + stride)/stride : 0;
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, stride ? 1 : n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), stride ? 1 + anchors : n_rows);
+        if (stride) {
+            // Old R plus W projected columns. The last verified token can never be part of a rejection.
+            conv_log[i] = ggml_new_tensor_2d(ctx, type_r, n_ch, n_rs_seq + 3);
+            update_log[i] = ggml_new_tensor_2d(ctx, type_s, 24*(1 + 3*(128 + 64)), n_rs_seq);
+            ggml_format_name(conv_log[i], "gdp_history_%d", i);
+            ggml_format_name(update_log[i], "gdp_updates_%d", i);
+        }
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
@@ -246,7 +295,15 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // pending rollback is single-use
                 const bool pending = rs_idx[seq_id] != 0;
                 if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
-                    if (rs_replay) {
+                    if (stride) {
+                        const int k = (int) cell.rs_max - rollback; // accepted drafts, seed excluded
+                        const bool pre = stride == (int) n_rs_seq + 1;
+                        const int cp = k/stride;
+                        const int rem = k%stride;
+                        recover(sparse_dev, (int) r_l.size(), r_l.data(), s_l.data(), conv_log.data(),
+                                update_log.data(), cp + 1, pre ? 0 : k - rem + 1, k + 1);
+                        cell.rs_max = 0; // live row materialized, invalidate single-use journal
+                    } else if (rs_replay) {
                         // the next ubatch replays only the kept pending tokens
                         cell.rs_pend -= rollback;
                         cell.rs_max = 0;
@@ -489,12 +546,13 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // TODO: non-sequential equal split can be done if using unified KV cache
-                //       for simplicity, we always use sequential equal split for now
+                // Multi-slot decode uses a non-sequential split so idle slot ids
+                // cannot fragment one wave into per-slot M=1 ubatches.
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
-                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                const bool sequential = chonk_multiuser_sequential_split(false, n_seq_max);
+                ubatch = balloc.split_equal(n_ubatch, sequential, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -808,6 +866,11 @@ size_t llama_memory_recurrent::size_r_bytes() const {
     }
 
 
+    for (const auto * history : conv_log) {
+        if (history) {
+            size_r_bytes += ggml_nbytes(history);
+        }
+    }
     return size_r_bytes;
 }
 
@@ -820,7 +883,7 @@ size_t llama_memory_recurrent::size_s_bytes() const {
         }
     }
 
-    for (const auto * sp : { &spk_l, &spv_l, &spgb_l }) {
+    for (const auto * sp : { &spk_l, &spv_l, &spgb_l, &update_log }) {
         for (const auto & s : *sp) {
             if (s != nullptr) {
                 size_s_bytes += ggml_nbytes(s);

@@ -1,4 +1,7 @@
 #include "llama-graph.h"
+#include "../ggml/src/chonk-pp.h"
+
+#include "chonk-prefill.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1322,6 +1325,19 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    if (cparams.chonk_tree) {
+        // NemoChonk has no RoPE or relative position bias. Physical cell 3
+        // is temporary. Hide A and AA before BOTH the indexer and attention.
+        auto * mask = inp_attn->self_attn_mask.raw;
+        const auto * idx = static_cast<const int64_t *>(inp_attn->self_k_idxs->data);
+        GGML_ASSERT(!inp_attn->self_attn_mask.rows && mask->ne[1] == 4);
+        for (int i : { 1, 2 }) {
+            GGML_ASSERT(idx[i] >= 0 && idx[i] < mask->ne[0]);
+            auto * cell = static_cast<char *>(mask->data)+3*mask->nb[1]+idx[i]*mask->nb[0];
+            if (mask->type == GGML_TYPE_F16) *(ggml_fp16_t *) cell = llama_cast<ggml_fp16_t>(-INFINITY);
+            else *(float *) cell = -INFINITY;
+        }
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1630,6 +1646,9 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
+    t_proxy_ids   = nullptr;
+    t_proxy_out   = nullptr;
+    sweep_hc      = 0;
     t_logits      = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
@@ -1639,6 +1658,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    t_sampled_batch = nullptr;
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -1820,7 +1840,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
         res->set_params(params);
 
         // the MoE cache banks in the compute buffer must be the first tensors of the graph
-        if (moe_cache) {
+        if (moe_cache && !params.sweep_streams) {
             moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
         }
     }
@@ -2008,11 +2028,52 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                   int   il) const {
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
+    if (!model.dual_projections.empty()) {
+        const auto it = model.dual_projections.find(w);
+        if (it != model.dual_projections.end()) {
+            const auto & p = it->second;
+            // In CHONK_DUALBANK_STREAM=1 mode, mixed layers are already split into hot/cold banks in build_moe_ffn.
+            if (chonk_db::stream_enabled() && p.mx && p.iq) {
+                goto standard_mm_id;
+            }
+            auto map = p.slots->map;
+            chonk_db::require(!slots && !moe_cache && !w_s && !x_s && loras->empty() && map,
+                              "requires resident unscaled experts without adapters");
+            if (!ggml_is_contiguous(ids)) ids = ggml_cont(ctx0, ids);
+            if (!p.mx || !p.iq) {
+                auto local = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, map, 1, map->ne[0]),
+                                           ggml_reshape_1d(ctx0, ids, ggml_nelements(ids)));
+                ids = ggml_reshape_2d(ctx0, local, ids->ne[0], ids->ne[1]);
+            } else {
+                auto buft = ggml_backend_buffer_get_type(w->buffer);
+                auto dev = ggml_backend_buft_get_device(buft);
+                chonk_db::require(sched && dev && buft == ggml_backend_dev_buffer_type(dev) &&
+                                  ggml_backend_buffer_get_type(p.iq->buffer) == buft &&
+                                  ggml_backend_buffer_get_type(map->buffer) == buft &&
+                                  !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA"),
+                                  "both banks and map must reside on one CUDA device");
+                auto x = build_hadamard_input(w, cur);
+                if (x->type != GGML_TYPE_F32) x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+                if (!ggml_is_contiguous(x)) x = ggml_cont(ctx0, x);
+                auto node = llama_moe_cache::mixed_projection(ctx0, p.iq, p.mx, map, ids, x);
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                    auto backend = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_get_device(backend) == dev && ggml_backend_supports_op(backend, node)) {
+                        ggml_backend_sched_set_tensor_backend(sched, node, backend);
+                        return node;
+                    }
+                }
+                throw std::runtime_error("chonk.dualbank.v1: unsupported M102 operation (use -ub <= 64)");
+            }
+        }
+    }
+standard_mm_id:
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
+    // Only substitute the weight. Hadamard, precision, IDs and scales use the original model.
+    ggml_tensor * staged = slots == nullptr && moe_cache ? moe_cache->prefill_weight(*this, w, il) : nullptr;
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, staged ? staged : w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
@@ -2211,6 +2272,14 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+ggml_tensor * llm_graph_context::sweep_fused(ggml_tensor * op) const {
+    if (!ggml_backend_dev_supports_op(sweep_fuse_dev, op)) {
+        return nullptr;
+    }
+    ++res->sweep_hc;
+    return op;
+}
+
 static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
     if (limit > 0) {
         x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
@@ -2331,6 +2400,13 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
+                if (sweep_fuse_dev) {
+                    if (auto * fused = sweep_fused(chonk_pp::relu_sqr(ctx0, cur, hparams.relu_clamp))) {
+                        cur = fused;
+                        cb(cur, "ffn_sqr(relu)", il);
+                        break;
+                    }
+                }
                 cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
@@ -2412,7 +2488,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         const std::function<void()> & after_lookup) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2432,7 +2509,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        after_lookup
     );
 }
 
@@ -2459,7 +2537,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         const std::function<void()> & after_lookup) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2546,9 +2625,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
-    // select experts
+    // select experts (optional opt-in cache-aware route bias during decode; probs stays unbiased!)
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
+        if (moe_cache != nullptr && il >= 0) {
+            selection_probs = moe_cache->build_route_bias(*this, il, selection_probs);
+        }
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
@@ -2607,6 +2689,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    if (sweep_routes.latent && !sweep_routes.join) {
+        // Keep the original router (including bias, top-k, normalization
+        // and scale). Export its outputs before any expert lookup.
+        GGML_ASSERT(arch == LLM_ARCH_NEMOCHONK && !weight_before_ffn && !post_exp_norm);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, selected_experts, sweep_routes.ids));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, weights, sweep_routes.weights));
+        // The copy, not its destination: a consumer is then ordered after every read of the routed input.
+        auto * latent = ggml_cpy(ctx0, cur, sweep_routes.latent);
+        ggml_build_forward_expand(gf, latent);
+        return latent;
+    }
+
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
@@ -2621,24 +2715,94 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    const bool defer_after_lookup = bool(after_lookup) && arch != LLM_ARCH_NEMOCHONK;
+
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
-    ggml_build_forward_expand(gf, cur);
+    if (!after_lookup || defer_after_lookup) {
+        ggml_build_forward_expand(gf, cur);
+    }
+
+    // Zero-copy split-bank streaming (CHONK_DUALBANK_STREAM=1):
+    // Pin hot MXFP4 experts resident on CUDA0 and stream cold IQ3_XXS/IQ2_S experts through llama_moe_cache.
+    auto find_dual_proj = [&](ggml_tensor * w) -> const chonk_db::projection * {
+        if (!w || model.dual_projections.empty()) {
+            return nullptr;
+        }
+        const auto it = model.dual_projections.find(w);
+        return it != model.dual_projections.end() ? &it->second : nullptr;
+    };
+    const chonk_db::projection * db_up   = chonk_db::stream_enabled() ? find_dual_proj(up_exps)   : nullptr;
+    const chonk_db::projection * db_gate = chonk_db::stream_enabled() ? find_dual_proj(gate_exps) : nullptr;
+    const chonk_db::projection * db_down = chonk_db::stream_enabled() ? find_dual_proj(down_exps) : nullptr;
+    const bool is_dual_stream = chonk_db::stream_enabled() && moe_cache != nullptr &&
+        db_up != nullptr && db_down != nullptr &&
+        db_up->mx != nullptr && db_up->iq != nullptr &&
+        db_down->mx != nullptr && db_down->iq != nullptr &&
+        (gate_exps == nullptr || (db_gate != nullptr && db_gate->mx != nullptr && db_gate->iq != nullptr));
+
+    ggml_tensor * hot_ids  = nullptr;
+    ggml_tensor * cold_ids = nullptr;
+    if (is_dual_stream) {
+        chonk_db::require(!gate_up_exps && !up_exps_b && !gate_exps_b && loras->empty() &&
+                          db_up->slots && db_up->slots->map && sched,
+                          "streaming requires unmerged unbiased experts without adapters on CUDA");
+        ggml_tensor * sel_c = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * split = llama_moe_cache::dualbank_split(ctx0, sel_c, db_up->slots->map, db_up->slots->hot, db_up->slots->cold);
+        auto buft = ggml_backend_buffer_get_type(db_up->mx->buffer);
+        auto dev  = ggml_backend_buft_get_device(buft);
+        bool bound_split = false;
+        if (dev != nullptr) {
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                auto backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == dev && ggml_backend_supports_op(backend, split)) {
+                    ggml_backend_sched_set_tensor_backend(sched, split, backend);
+                    bound_split = true;
+                    break;
+                }
+            }
+        }
+        chonk_db::require(bound_split, "streaming dualbank_split op unsupported on hot-bank CUDA device");
+        ggml_build_forward_expand(gf, split);
+        hot_ids  = ggml_view_2d(ctx0, split, sel_c->ne[0], sel_c->ne[1], sel_c->ne[0] * sizeof(int32_t), 0);
+        cold_ids = ggml_view_2d(ctx0, split, sel_c->ne[0], sel_c->ne[1], sel_c->ne[0] * sizeof(int32_t), split->nb[2]);
+    }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+    llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+        is_dual_stream ?
+            moe_cache->build_lookup(*this, { il, db_up->iq, db_gate ? db_gate->iq : nullptr, db_down->iq, nullptr, weight_before_ffn, false, bool(after_lookup), defer_after_lookup, /*sparse_ids=*/true }, cold_ids, weights) :
+            moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, bool(after_lookup), defer_after_lookup }, selected_experts, weights);
+    ggml_tensor * moe_weights = cache.weights != nullptr ? cache.weights : weights;
+
+    // Hoist Fiddler direct cold-miss doorbell BEFORE after_lookup() (mixer + shared FFN) on NemoChonk so
+    // CPU cold-expert DDR5 GEMV overlaps the full mixer + shared FFN + PCIe fill + GPU hot-expert window.
+    if (moe_cache != nullptr && after_lookup && !defer_after_lookup && !weight_before_ffn &&
+            cache.host_ids != nullptr && moe_cache->can_cold_call_early(cache)) {
+        ggml_tensor * cur_early = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+        moe_cache->build_host_call_early(*this, cache, cur_early, is_dual_stream ? cold_ids : selected_experts);
+    }
+
+    // Build independent work between the device cache fills and their first consumer.
+    // This is synchronous graph construction, never a CUDA host callback.
+    if (after_lookup && !defer_after_lookup) {
+        after_lookup();
+        ggml_build_forward_expand(gf, cur);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
         // repeat cur to [n_embd, n_expert_used, n_tokens]
         ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
-        cur = ggml_mul(ctx0, repeated, weights);
+        cur = ggml_mul(ctx0, repeated, moe_weights);
         cb(cur, "ffn_moe_weighted", il);
     }
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
+    ggml_tensor * active_up_exps   = up_exps;
+    ggml_tensor * active_gate_exps = gate_exps;
+    ggml_tensor * active_down_exps = down_exps;
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
@@ -2659,7 +2823,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(active_up_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2667,8 +2831,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(up, "ffn_moe_up_biased", il);
             }
 
-            if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+            if (active_gate_exps) {
+                cur = build_lora_mm_id(active_gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2680,7 +2844,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
         }
 
-        const bool has_gate = gate_exps || gate_up_exps;
+        const bool has_gate = active_gate_exps || gate_up_exps;
 
         switch (type_op) {
             case LLM_FFN_SILU:
@@ -2769,7 +2933,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(active_down_exps) != GGML_PREC_BF16;
 
         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 
@@ -2778,7 +2942,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(active_down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2788,12 +2952,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+    ggml_tensor * experts = nullptr;
+    if (is_dual_stream) {
+        // Pass 1: Resident hot MXFP4 bank on CUDA0 (runs while cold cache_fill PCIe DMA is in flight).
+        active_up_exps   = db_up->mx;
+        active_gate_exps = db_gate ? db_gate->mx : nullptr;
+        active_down_exps = db_down->mx;
+        ggml_tensor * hot_experts = build_experts(cur, hot_ids, nullptr, false);
+        ggml_build_forward_expand(gf, hot_experts);
+
+        // Pass 2: Cached cold IQ3_XXS/IQ2_S bank via llama_moe_cache (or direct fallback on prefill).
+        active_up_exps   = db_up->iq;
+        active_gate_exps = db_gate ? db_gate->iq : nullptr;
+        active_down_exps = db_down->iq;
+        ggml_tensor * cold_experts = cache.slots == nullptr ?
+            build_experts(cur, cold_ids, nullptr, false) :
+            moe_cache->build_experts(*this, cache, cur, cold_ids,
+                    [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                    }, &build_experts, defer_after_lookup ? after_lookup : std::function<void()>{});
+        experts = ggml_add(ctx0, hot_experts, cold_experts);
+        cb(experts, "ffn_moe_dualbank_merged", il);
+    } else {
+        experts = cache.slots == nullptr ?
+            build_experts(cur, selected_experts, nullptr, true) :
+            moe_cache->build_experts(*this, cache, cur, selected_experts,
+                    [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                    }, &build_experts, defer_after_lookup ? after_lookup : std::function<void()>{});
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -2818,7 +3005,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
+        experts = ggml_mul(ctx0, experts, moe_weights);
         cb(experts, "ffn_moe_weighted", il);
     }
 
@@ -3320,6 +3507,24 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+#ifdef GGML_USE_CUDA
+        // Single sweep validates CUDA placement before execution. Leave the scatter out of
+        // the graph only when this device accepts both the causal mask and the raw picks.
+        if (n_kv_max == 2048 && kq_mask && kq_mask->op == GGML_OP_TOP_K_MASK && kq_mask->ne[0] >= 4096 &&
+                !kq_mask->src[2] && !kq_mask->src[3] && !kq_mask->src[4] &&
+                kq_mask->src[0]->op == GGML_OP_CUSTOM && !strcmp(kq_mask->src[0]->name, "chonk_sweep_causal") &&
+                chonk_pp::opt_in("CHONK_PP_DIRECT_TOPK_FA")) {
+            auto * dev = model.dev_layer(il);
+            if (dev && !strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA")) {
+                cur->src[3] = kq_mask->src[0];
+                cur->src[8] = kq_mask->src[1];
+                if (!ggml_backend_dev_supports_op(dev, cur)) {
+                    cur->src[3] = kq_mask;
+                    cur->src[8] = nullptr;
+                }
+            }
+        }
+#endif
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {
@@ -3579,7 +3784,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3625,9 +3831,9 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
+    auto * kv_rows = mask ? nullptr : inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -4387,7 +4593,7 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), inp->rs_z,
                     get_state_rows, in_place, from_cache);
 }
 
@@ -4424,7 +4630,7 @@ void llm_graph_context::build_conv_state_store(
     // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
     //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
     // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
-    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t K  = mctx_cur->checkpoint_stride() ? 1 : (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
     // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
@@ -4846,14 +5052,33 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
-
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }
     }
+
+    // Opt-in batched top-1 GPU argmax (replaces 32 serial per-row sampling chains + ggml_pad copy across all B=1 verify widths).
+    static const bool w31_top1 = [] {
+        const char * value = getenv("LLAMA_CHONK_W31_TOP1");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (w31_top1 && model.arch == LLM_ARCH_NEMOCHONK && !hparams.n_layer_nextn &&
+            n_rows >= 1 && n_rows <= 64 && ubatch.n_tokens == n_rows && ubatch.n_seqs_unq == 1 &&
+            cparams.n_outputs_max_per_seq >= n_rows && samplers.size() == 1 &&
+            sampling_rows.size() == 1 && sampling_rows.begin()->first == samplers.begin()->first &&
+            ggml_is_matrix(res->t_logits) && res->t_logits->type == GGML_TYPE_F32 &&
+            res->t_logits->ne[0] == 262144 && res->t_logits->ne[1] == n_rows) {
+        if (auto * ids = llama_sampler_batch_top1(samplers.begin()->second, ctx0, gf, res->t_logits)) {
+            ggml_build_forward_expand(gf, ids);
+            res->t_sampled_batch = ids;
+            res->t_sampling_all.push_back(ids);
+            return;
+        }
+    }
+
+    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     static const std::vector<uint32_t> no_rows;
 

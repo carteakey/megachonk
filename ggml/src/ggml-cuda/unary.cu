@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "chonk-prefill.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -784,6 +785,7 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
     const ggml_tensor * src = relu_node->src[0];
     cudaStream_t stream = ctx.stream();
+    chonk_timing::scope timer(chonk_timing::hc, stream);
 
     GGML_ASSERT(ggml_is_contiguous(src));
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);

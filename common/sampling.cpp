@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "sm86_cold_entropy_moe_router.cuh"
 
 #include "common.h"
 #include "fit.h"
@@ -12,9 +13,64 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
+#if defined(__SSE2__) || defined(_M_X64)
+// true if any of the 16 floats is greater than t (NaN never is)
+static inline bool any_gt_16(const float * x, float t) {
+    const __m128 vt = _mm_set1_ps(t);
+    const __m128 a  = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(x),     vt), _mm_cmpgt_ps(_mm_loadu_ps(x +  4), vt));
+    const __m128 b  = _mm_or_ps(_mm_cmpgt_ps(_mm_loadu_ps(x + 8), vt), _mm_cmpgt_ps(_mm_loadu_ps(x + 12), vt));
+    return _mm_movemask_ps(_mm_or_ps(a, b)) != 0;
+}
+#endif
+
+// Fill cur with the only candidates a leading top-k can keep: the first k tokens, then each later token
+// that beats the k-th best logit seen so far. top-k (k <= 128) runs std::partial_sort, which leaves its
+// heap untouched for every other token, so the result is bit-identical to a full fill, ties included.
+// Returns false, for a full fill, when a NaN in the first k tokens leaves that heap without a defined order
+// or when logits rise with the token id, so that most tokens qualify and prefiltering only adds work.
+static bool fill_top_k_candidates(std::vector<llama_token_data> & cur, const float * logits, int n_vocab, int k) {
+    float heap[128]; // min-heap of the k best logits seen so far
+    cur.clear();
+    for (int i = 0; i < k; ++i) {
+        if (std::isnan(logits[i])) {
+            return false;
+        }
+        heap[i] = logits[i];
+        cur.push_back({ i, logits[i], 0.0f });
+    }
+    std::make_heap(heap, heap + k, std::greater<float>());
+
+    const size_t max_cur = k + n_vocab/32; // random order keeps about k*ln(n_vocab/k)
+    for (int i = k; i < n_vocab; ) {
+#if defined(__SSE2__) || defined(_M_X64)
+        if (i + 16 <= n_vocab && !any_gt_16(logits + i, heap[0])) {
+            i += 16;
+            continue;
+        }
+#endif
+        for (const int end = std::min(i + 16, n_vocab); i < end; ++i) {
+            if (logits[i] > heap[0]) {
+                std::pop_heap(heap, heap + k, std::greater<float>());
+                heap[k - 1] = logits[i];
+                std::push_heap(heap, heap + k, std::greater<float>());
+                cur.push_back({ i, logits[i], 0.0f });
+            }
+        }
+        if (cur.size() > max_cur) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -131,7 +187,20 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // k when the first active sampler is a CPU top-k that partial-sorts (k <= 128), else 0.
+    // Disabled samplers are named "?...", backend-initialized ones "+..." or "-...".
+    int leading_top_k() const {
+        for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+            const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
+            if (name[0] != '?') {
+                return std::strcmp(name, "top-k") == 0 && params.top_k <= 128 ? params.top_k : 0;
+            }
+        }
+        return 0;
+    }
+
+    // full: something other than the chain reads or edits the candidates first
+    void set_logits(struct llama_context * ctx, int idx, bool full) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -156,9 +225,12 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            const int k = full ? 0 : leading_top_k();
+            if (k <= 0 || k >= n_vocab || !fill_top_k_candidates(cur, logits, n_vocab, k)) {
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
@@ -524,16 +596,18 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
+        /* .cur     = */ { gsmpl->cur_p.data, gsmpl->cur_p.data + gsmpl->cur_p.size }, // not the dropped candidates
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    result->cur_p.data = result->cur.data(); // re-point to the clone's buffer
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -550,7 +624,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     dst->params     = src->params;
     dst->prev       = src->prev;
-    dst->cur        = src->cur;
+    dst->cur.assign(src->cur_p.data, src->cur_p.data + src->cur_p.size);
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
@@ -611,6 +685,55 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct llama_sampler ** logit_bias) {
+    if (logit_bias) {
+        *logit_bias = nullptr;
+    }
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->params.n_probs != 0) {
+        return false;
+    }
+    const auto & p = gsmpl->params;
+    const int32_t n = llama_sampler_chain_n(gsmpl->chain);
+    bool active = false; // an enabled sampler ran before this one
+    for (int32_t i = 0; i < n; ++i) {
+        const llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        std::string name = llama_sampler_name(smpl);
+        if (!name.empty() && (name[0] == '+' || name[0] == '-')) {
+            name.erase(0, 1); // backend support marker
+        }
+        bool keeps_top;
+        if (!name.empty() && name[0] == '?') {
+            keeps_top = true; // llama_sampler_init_empty("?name"): the sampler was disabled at init
+        } else if (name == "greedy") {
+            return i == n - 1;
+        } else if (name == "logit-bias" && !active && logit_bias) {
+            // user bias + ignore_eos / suppressed tokens: replayed on the backend before its argmax
+            // (the same logit + bias add), so it must come before anything that reorders or masks
+            *logit_bias = smpl;
+            continue;
+        } else if (name == "top-k" || name == "top-p" || name == "min-p" || name == "top-n-sigma" ||
+                   name == "temp" || name == "temp-ext") {
+            keeps_top = true; // filters always keep the top token, positive scaling keeps the order
+        } else if (name == "penalties") {
+            keeps_top = p.penalty_last_n == 0 ||
+                (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f);
+        } else if (name == "dry") {
+            keeps_top = p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0;
+        } else if (name == "typical") {
+            keeps_top = p.typ_p >= 1.0f;
+        } else if (name == "xtc") {
+            keeps_top = p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f;
+        } else {
+            keeps_top = false; // late logit-bias, dist, mirostat, adaptive-p, infill, unknown
+        }
+        if (!keeps_top) {
+            return false;
+        }
+        active = active || name[0] != '?';
+    }
+    return false;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -624,7 +747,20 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // v2_c3: a token-only backend chain (llama_attach_target_argmax) copies back no logits row, so
+    // set_logits() would spend ~80-160 us/row filling 262k candidates from a stale host buffer
+    if (!grmr && !rbudget) {
+        const llama_token tok = llama_get_sampled_token_ith(ctx, idx);
+        if (tok != LLAMA_TOKEN_NULL && !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+            gsmpl->cur.assign(1, llama_token_data{tok, 0.0f, 1.0f});
+            cur_p = { gsmpl->cur.data(), 1, 0, false };
+            return tok;
+        }
+    }
+
+    const bool grammar_now = grammar_first && grammar_should_apply(gsmpl);
+
+    gsmpl->set_logits(ctx, idx, grammar_now || (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -651,7 +787,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
 
-    if (grammar_first && grammar_should_apply(gsmpl)) {
+    if (grammar_now) {
         llama_sampler_apply(grmr, &cur_p);
     }
 
@@ -678,7 +814,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 
@@ -705,8 +841,19 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
-
+        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (id != draft[i] && chonk_cold::routing_config().preset && !grammar_first && !gsmpl->params.backend_sampling &&
+                common_sampler_is_argmax(gsmpl) && llama_get_sampled_token_ith(ctx, idxs[i]) == LLAMA_TOKEN_NULL &&
+                id >= 0 && id < llama_vocab_n_tokens(vocab) && draft[i] >= 0 && draft[i] < llama_vocab_n_tokens(vocab) &&
+                !llama_vocab_is_eog(vocab, id) && !llama_vocab_is_eog(vocab, draft[i]) &&
+                !llama_vocab_is_control(vocab, id) && !llama_vocab_is_control(vocab, draft[i])) {
+            const float * logits = llama_get_logits_ith(ctx, idxs[i]);
+            if (logits) {
+                const float gap = logits[id] - logits[draft[i]];
+                // p_draft / p_winner >= 0.90 on raw logits (unit temperature).
+                if (gap >= 0 && gap <= 0.1053605156578263f) { id = draft[i]; }
+            }
+        }
         common_sampler_accept(gsmpl, id, true);
 
         result.push_back(id);

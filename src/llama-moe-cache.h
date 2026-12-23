@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -9,6 +10,16 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_chonk_moe_snapshot;
+struct llama_chonk_runtime_status;
+
+// the experts in CPU memory: a pageable buffer is uploaded slower and cannot be read by the lookup in the graph
+struct llama_moe_cache_host_experts {
+    size_t  pinned_bytes    = 0;
+    size_t  pageable_bytes  = 0;
+    int32_t n_pinned_bufs   = 0;
+    int32_t n_pageable_bufs = 0;
+};
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -19,6 +30,9 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    bool          early = false;       // independent mixer follows the lookup
+    bool          defer_early = false; // true when after_lookup is deferred to between_passes
+    bool          sparse_ids = false;  // true when selected_experts may contain -1 slots (e.g. dual-bank streaming cold IDs)
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -34,6 +48,18 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // true when a deferred after_lookup callback is expected to run in build_experts(between_passes)
+    bool early_deferred = false;
+
+    // Early hoisted cold-miss doorbell call (LLAMA_CHONK_CPU_COLD_MISS=1): issued before mixer/shared FFN
+    // so host DDR5 GEMV overlaps the full mixer + shared FFN + GPU fill + GPU hot-expert window.
+    ggml_tensor * cold_ticket = nullptr;
+    ggml_tensor * cold_input  = nullptr;
+    ggml_tensor * cold_sel    = nullptr;
+
+    // [1, n_expert_used, n_tokens] renormalized router weights when AdapMoE Soft Top-K is active, else nullptr
+    ggml_tensor * weights = nullptr;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -52,6 +78,27 @@ enum llama_moe_cache_scale {
 // with a CPU share it then also calls the host from within the graph for the misses it leaves to the CPU, which are computed while the device computes the others
 class llama_moe_cache {
 public:
+    // CUDA-only projection with two resident typed banks. Verify backend support before graph use.
+    // map[e] = MX slot or bitwise complement of the IQ slot. ids contains logical IDs.
+    static ggml_tensor * mixed_projection(ggml_context * ctx, ggml_tensor * iq, ggml_tensor * mx,
+            ggml_tensor * map, ggml_tensor * ids, ggml_tensor * x) {
+        ggml_tensor * args[] = { iq, x, ids, mx, map };
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, iq->ne[1], ids->ne[0], ids->ne[1], 1,
+                args, 5, nullptr, 1, const_cast<char *>("ggml_internal_iq_mixed"));
+    }
+
+    // CUDA-only zero-copy splitter for CHONK_DUALBANK_STREAM=1:
+    // Output [n_used, n_tokens, 2] I32: plane 0 = hot_ids (>=0 or -1), plane 1 = cold_ids (>=0 or -1).
+    static ggml_tensor * dualbank_split(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * map,
+            int32_t hot, int32_t cold) {
+        ggml_tensor * args[] = { ids, map };
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 2, 1,
+                args, 2, nullptr, 1, const_cast<char *>("ggml_internal_dualbank_split"));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = hot;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = cold;
+        return res;
+    }
+
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
@@ -60,6 +107,15 @@ public:
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
+
+    // the experts of a model in CPU memory, also without a cache
+    static llama_moe_cache_host_experts host_experts(const llama_model & model);
+
+    // the experts that this cache reads, mmap'd weights that it page-locked in place count as pinned
+    llama_moe_cache_host_experts host_experts() const;
+
+    // fills in the fields of the cache
+    void runtime_status(llama_chonk_runtime_status & out) const;
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
@@ -74,14 +130,41 @@ public:
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
+    // True only for a device lookup with side-stream fills.
+    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
+
+    // Optional 0.000-KLD cross-layer lookahead prefetch (A05): asynchronously stage up to max_prefetch
+    // predicted cold misses for layer il on the side copy stream (in-graph, CUDA-Graph safe, no CPU doorbell).
+    void build_lookahead_prefetch(const llm_graph_context & g, int32_t il,
+            ggml_tensor * up_exps, ggml_tensor * down_exps,
+            ggml_tensor * selected_experts, int32_t max_prefetch, float promote_crf = 0.f) const;
+
+    // U3 SP-MoE layer l -> l+1 speculative prefetch eligibility and epoch lifecycle (LLAMA_CHONK_SPMOE_PREFETCH=1).
+    bool spmoe_can_lookahead(const llm_graph_context & g, int32_t il) const;
+    void spmoe_epoch_open (int32_t seq_id);
+    void spmoe_draft_hint (int32_t seq_id, int32_t depth, int32_t prev_tok, int32_t proposed_tok);
+    void spmoe_epoch_seal (int32_t seq_id);
+    void spmoe_epoch_close(int32_t seq_id, int32_t kept_depth, bool mismatch);
+
+    // Optional cache-aware route bias before top-k selection (LLAMA_CHONK_ROUTE_BIAS > 0, decode only, unbiased expert weights).
+    ggml_tensor * build_route_bias(const llm_graph_context & g, int32_t il, ggml_tensor * selection_probs) const;
+
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
-    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    //    optional router_weights enables cache-aware Soft Top-K cold-tail pruning when LLAMA_CHONK_SOFT_TOPK_TAU > 0
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts,
+            ggml_tensor * router_weights = nullptr) const;
+
+    // Optional early host launch (before independent mixer + shared FFN) for direct cold-miss CPU compute.
+    bool can_cold_call_early(const llama_moe_cache_lookup & lookup) const;
+    void build_host_call_early(const llm_graph_context & g, llama_moe_cache_lookup & lookup, ggml_tensor * cur, ggml_tensor * selected_experts) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
+    // when two passes are built, optional between_passes runs after the cached-hit pass and before the miss pass
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+            const std::function<void()> & between_passes = {}) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
@@ -94,8 +177,12 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
+    // bulk: the batch uses most experts of the layer
     // returns false if direct I/O is not used for w
-    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size, bool bulk);
+
+    // for large batches: hint that the used experts of the pageable host experts w are uploaded soon through the page cache
+    void will_need_experts(const ggml_tensor * w, const std::vector<bool> & used, bool bulk) const;
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
@@ -105,8 +192,35 @@ public:
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
 
+    // Large MUL_MAT_ID graphs copy host experts through scheduler scratch.
+    struct prefill_totals {
+        size_t layers, h2d, d2d;
+        double joins_ms, ids_ms;
+    };
+    prefill_totals prefill_counts() const;
+    bool supports_superbatch() const;
+
+    // One-shot, exclusive bulk graph. The scheduler owns no staged weights.
+    ggml_backend_t sweep_backend() const;
+    bool begin_single_sweep_prefill(ggml_backend_sched_t sched, uint32_t rows, uint32_t tiles);
+    bool prime_single_sweep();
+    bool wait_single_sweep(int il);
+    bool consume_single_sweep(int il);
+    bool sweep_weights(int il, const void * & up, const void * & down) const;
+    bool end_single_sweep_prefill(size_t & h2d, size_t & d2d);
+    bool begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible,
+            int32_t seq_id = -1, int32_t pos_begin = -1, int32_t pos_end = -1, uint32_t sweep_tiles = 0);
+    ggml_tensor * prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const;
+    bool prepare_prefill(ggml_cgraph * graph);
+    bool prestage_layer(size_t ordinal);
+    bool stage_layer(size_t ordinal);
+    bool end_prefill();
+
     // the largest ubatch that copies no host experts to a device, 0 if none
     uint32_t borrow_n_tokens() const;
+
+    // effective min in-graph token limit across all cached groups (clamped by borrow_n_tokens and slot capacity), 0 if unavailable
+    uint32_t max_in_graph_tokens() const;
 
     // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
     static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
@@ -116,7 +230,7 @@ public:
 
     // borrow up to size bytes of the compute buffer of the device, once per context
     // plan_only: nothing moves to the compute buffer, borrow_size gives what would (for a model that is loaded without allocations)
-    void borrow(ggml_backend_t backend, size_t size, bool plan_only = false);
+    void borrow(ggml_backend_t backend, size_t size, bool plan_only = false, uint32_t width = 0);
     bool borrow_active() const;
 
     // size of the experts that the compute buffer of a device holds, nullptr for all the devices
@@ -130,7 +244,11 @@ public:
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
+    // Opt-in snapshot of cumulative per-group and per-layer stats for LLAMA_CHONK_PROFILE=1 (read-only, no state reset).
+    bool profile_snapshot(llama_chonk_moe_snapshot & out) const;
+
 private:
+    friend struct llama_test_moe_inputs;
     struct impl;
     std::unique_ptr<impl> pimpl;
 };

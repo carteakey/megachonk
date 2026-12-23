@@ -1,4 +1,6 @@
 #include "llama-context.h"
+#include "chonk-prefill.h"
+#include "../ggml/src/chonk-pp.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -7,16 +9,25 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-adapter.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "chonk-cold-tail.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "chonk-runtime.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+#include "ggml-cuda-sweep.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -192,10 +203,29 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
-    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
-        LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
-                        __func__, cparams.n_rs_seq);
+    // NemoChonk's padded oracle expands each token into R steps. Only compact GDP stores real-token snapshots.
+    const bool padded_nemo = model.arch == LLM_ARCH_NEMOCHONK && !hparams.ssm_gdp_compact_state;
+    if (cparams.n_rs_seq > 0 && (padded_nemo || !llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+        llama_log_internal(padded_nemo ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_DEBUG,
+                           "%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
+                           __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
+    }
+
+    // Sparse GDP rollback (LLAMA_CHONK_ROLLBACK_STRIDE) requires n_seq_max == 1.
+    // With n_seq_max > 1 on NemoChonk, n_rs_seq > 2 allocates a dense F32 RS table
+    // (~966 MiB/seq at W=31 = 7.73 GiB at -np 8), starving the GPU MoE cache.
+    // At -np 16/32 even W=2 doubles snapshot rows (1.45 / 2.90 GiB). Cap W at 1
+    // so the extra plane stays half of the -np 8 W=2 footprint. Plain serving
+    // keeps n_rs_seq == 0. LLAMA_CHONK_RS_SEQ_MAX overrides the cap.
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.n_rs_seq > 0) {
+        const uint32_t clamped = chonk_clamp_n_rs_seq(cparams.n_seq_max, cparams.n_rs_seq, false);
+        if (clamped != cparams.n_rs_seq) {
+            LLAMA_LOG_WARN("%s: clamping n_rs_seq=%u to %u for NemoChonk with n_seq_max=%u "
+                           "(sparse GDP rollback requires n_seq_max=1; avoids dense RS VRAM blowup)\n",
+                           __func__, cparams.n_rs_seq, clamped, cparams.n_seq_max);
+            cparams.n_rs_seq = clamped;
+        }
     }
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
@@ -427,6 +457,8 @@ llama_context::llama_context(
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
+        const char * multi = getenv("CHONK_MULTI_SHAPE_GF_CACHE");
+        multi_shape = !graph_reuse_disable && multi && strcmp(multi, "1") == 0;
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
@@ -544,6 +576,9 @@ llama_context::llama_context(
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
             if (reg) {
+                if (multi_shape && !decode_epoch) {
+                    decode_epoch = (decode_epoch_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_decode_epoch");
+                }
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
@@ -644,12 +679,26 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
+            chonk_db::require(model.dual_projections.empty() || chonk_db::stream_enabled(), "disable MoE cache for resident banks (or set CHONK_DUALBANK_STREAM=1)");
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
         sched_reserve();
+
+        // Explicit calibration: split logical batches (including 512-token KLD chunks) into
+        // graph-sized ubatches. Include borrowed groups in the limit after scheduler reserve.
+        if (moe_cache && cparams.causal_attn && !cparams.training) {
+            const auto tail = chonk_tail::from_env();
+            if (tail.threshold && !tail.max_m) {
+                const uint32_t limit = moe_cache->max_in_graph_tokens();
+                if (limit && cparams.n_ubatch > limit) {
+                    cparams.n_ubatch = limit;
+                    LLAMA_LOG_INFO("chonk: cold-tail calibration ubatch=%u\n", limit);
+                }
+            }
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -677,6 +726,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    log_decode_stats();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -847,6 +898,7 @@ void llama_context::sched_new(const sched_params & params) {
         : ggml_backend_sched_new(
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
 
+    clear_decode_slots(DECODE_CLEAR_RESERVE);
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -864,6 +916,26 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// Only widen a single CUDA cache that can look up every layer at full decode width.
+static uint32_t moe_borrow_width(uint32_t limit, uint32_t seqs, uint32_t ubatch, uint32_t supported) {
+    return chonk_moe_borrow_width(limit, seqs, ubatch, supported);
+}
+
+static size_t moe_borrow_margin(size_t need, size_t divisor, bool wide) {
+    return wide ? std::max({ need/divisor, need/4, size_t(64) << 20 }) : need/divisor;
+}
+
+static size_t moe_borrow_budget(size_t have, size_t need, size_t margin, bool wide, size_t avail, size_t total) {
+    // Leave room outside the compute buffer for the new group's lookup state.
+    if (wide && (avail <= (size_t(256) << 20) || avail > total || total == SIZE_MAX)) {
+        return 0;
+    }
+    if (!need || have <= need || have - need <= margin) {
+        return 0;
+    }
+    return have - need - margin;
+}
+
 std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
     std::vector<std::pair<ggml_backend_t, size_t>> res;
 
@@ -872,14 +944,20 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
         return res;
     }
 
-    // a decode step (one token per sequence) must be a small ubatch
-    const uint32_t n_tokens = moe_cache->borrow_n_tokens();
-    if (n_tokens == 0) {
-        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: every ubatch copies the host experts to the device\n", __func__);
-        return res;
+    const uint32_t limit = moe_cache->borrow_n_tokens();
+    uint32_t supported = 0;
+    if (cparams.n_seq_max > limit && model.arch == LLM_ARCH_NEMOCHONK && !cparams.cb_eval &&
+            backends.size() == 1 && !cparams.pipeline_parallel) {
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends.front()));
+        if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+            supported = moe_cache->max_in_graph_tokens();
+        }
     }
-    if (std::min(cparams.n_ctx, cparams.n_ubatch) <= n_tokens || cparams.n_seq_max > n_tokens) {
-        LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: needs n_ubatch > %u and n_seq_max <= %u\n", __func__, n_tokens, n_tokens);
+    const uint32_t n_tokens = moe_borrow_width(limit, cparams.n_seq_max,
+            std::min(cparams.n_ctx, cparams.n_ubatch), supported);
+    if (!n_tokens) {
+        LLAMA_LOG_INFO("%s: no borrow for %u sequences (host limit %u, in-graph limit %u)\n",
+                __func__, cparams.n_seq_max, limit, supported);
         return res;
     }
 
@@ -887,15 +965,22 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
     const uint32_t n_seqs     = cparams.n_seq_max;
     const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
-    // without allocations, the reserve gives the sizes that the buffers would have
+    // Measure wide graphs without allocating a second compute buffer.
+    const bool probe = model.no_alloc() || n_tokens > limit;
     std::vector<size_t> sizes(backend_ptrs.size(), 0);
-    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, probe, probe ? sizes.data() : nullptr)) {
         LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
         return res;
     }
     for (ggml_backend_t backend : backends) {
         const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
-        const size_t size = model.no_alloc() ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        if (ib == backend_ptrs.size()) {
+            return {};
+        }
+        const size_t size = probe ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        if (size > SIZE_MAX/n_tokens) {
+            return {};
+        }
         res.emplace_back(backend, (size_t) ((uint64_t) size*n_tokens/n_measured));
     }
     return res;
@@ -987,6 +1072,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    clear_decode_slots(DECODE_CLEAR_RESERVE);
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1021,12 +1107,53 @@ void llama_context::sched_reserve() {
 
     resolve_fused_ops(mctx.get(), n_seqs);
 
+    // Size the wide graph before any live scratch exists. A size-only probe
+    // on an existing scheduler can free the banks borrowed by decode.
+    if (sched_created && !sched_child && !model.no_alloc() && chonk_pp::enabled() &&
+            model.arch == LLM_ARCH_NEMOCHONK && model.dual_projections.empty() &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && n_seqs == 1 && !cparams.training &&
+            cparams.causal_attn && cparams.flash_attn && cparams.fused_top_k_mask && cparams.op_offload &&
+            !cparams.cb_eval && !cparams.pipeline_parallel && !cparams.moe_random_routing &&
+            moe_cache && moe_cache->supports_superbatch()) {
+        pp_superbatch = chonk_pp::reserve_width(n_tokens, cparams.n_batch, cparams.n_ctx, [&](uint32_t width) {
+            std::vector<size_t> sizes(backend_ptrs.size());
+            auto * gf = graph_reserve(width, 1, 1, mctx.get(), true, sizes.data());
+            if (!gf || !chonk_attention_on_gpu(sched.get(), gf)) {
+                return false;
+            }
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                if (ggml_backend_buft_is_host(backend_buft[i])) {
+                    continue;
+                }
+                size_t avail = 0, total = 0;
+                ggml_backend_dev_memory(ggml_backend_get_device(backend_ptrs[i]), &avail, &total);
+                // Leave headroom for temporary CUDA allocations outside the graph.
+                if (sizes[i] > avail || avail - sizes[i] < (size_t(1) << 30)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
+    // LLAMA_MOE_CACHE_BORROW=1 asks for it, so tell why if nothing is borrowed
+    bool        borrow_asked = false;
+    std::string borrow_refusal;
     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
-        borrow_need = moe_cache_borrow_reserve(mctx.get());
+        const char * borrow = getenv("LLAMA_MOE_CACHE_BORROW");
+        if (borrow && strcmp(borrow, "0") == 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CACHE_BORROW=0 (disabled)\n", __func__);
+        } else {
+            borrow_need    = moe_cache_borrow_reserve(mctx.get());
+            borrow_asked   = borrow && strcmp(borrow, "1") == 0 && !model.no_alloc();
+            borrow_refusal = borrow_need.empty() ?
+                format("no device can lend its compute buffer for %u sequences", n_seqs) :
+                std::string("no layers of the cache could move to the compute buffer (see the messages above, some need a higher verbosity)");
+        }
     }
 
     // reserve worst-case graph
@@ -1071,13 +1198,36 @@ void llama_context::sched_reserve() {
     }
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
+    const size_t borrow_margin_div = [&]() -> size_t {
+        if (const char * env = getenv("LLAMA_MOE_CACHE_BORROW_MARGIN_DIV"); env != nullptr && *env != '\0') {
+            char * end = nullptr;
+            const long v = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 2 && v <= 16) {
+                return (size_t) v;
+            }
+        }
+        return 4;
+    }();
     for (const auto & [backend, need] : borrow_need) {
         const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
         const size_t have   = model.no_alloc() ? backend_buf_exp_size[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
-        const size_t margin = need/4;
-        LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
-                ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
-        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+        const bool wide = n_seqs > moe_cache->borrow_n_tokens();
+        const size_t margin = moe_borrow_margin(need, borrow_margin_div, wide);
+        size_t avail = 0, total = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(backend), &avail, &total);
+        LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin (div=%zu)\n", __func__,
+                ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0, borrow_margin_div);
+        const size_t budget = moe_borrow_budget(have, need, margin, wide, avail, total);
+        if (budget) {
+            moe_cache->borrow(backend, budget, model.no_alloc(), n_seqs);
+        } else {
+            LLAMA_LOG_INFO("%s: insufficient headroom for MoE cache borrowing\n", __func__);
+            borrow_refusal = format("insufficient headroom on %s: compute buffer %.2f MiB, small ubatches %.2f MiB, margin %.2f MiB, free memory %.2f MiB",
+                    ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0, avail/1024.0/1024.0);
+        }
+    }
+    if (borrow_asked && !moe_cache->borrow_active()) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_BORROW=1 has no effect: %s\n", __func__, borrow_refusal.c_str());
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -1095,6 +1245,20 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // Keep decode borrowing based on the ordinary graph. The wider graph
+    // uses scheduler scratch only. Restore the ordinary reserve below even
+    // if the allocation fails (the allocator can release its old buffer).
+    if (sched_created && pp_superbatch && !graph_reserve(pp_superbatch, 1, 1, mctx.get())) {
+        pp_superbatch = 0;
+        if (!graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get())) {
+            throw std::runtime_error("failed to restore decode buffers after superbatch allocation");
+        }
+    }
+
+    if (sched_created && chonk_pp::enabled() && model.arch == LLM_ARCH_NEMOCHONK) {
+        LLAMA_LOG_INFO("%s: NemoChonk superbatch reserved width=%u\n", __func__, pp_superbatch);
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1124,6 +1288,13 @@ void llama_context::sched_reserve() {
         ggml_backend_buffer_type_t buft    = backend_buft[i];
         if (!model.no_alloc()) {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                ggml_backend_get_device(backend) == model.dev_output()) {
+            // Account for runtime ggml_get_rows(h_nextn_src, h_rows) scratch + allocator overlap (observed +4.125 MiB on RTX 3090 draft ub=256).
+            backend_buf_exp_size[i] += GGML_PAD((size_t) n_tokens * model.hparams.n_embd_out() * sizeof(float) * 3 / 2, 262144);
+            if (supports_state_row()) {
+                backend_buf_exp_size[i] += 128*1024;
+            }
         }
         if (backend_buf_exp_size[i] > 1) {
             LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
@@ -1221,6 +1392,18 @@ uint32_t llama_context::n_seq_max() const {
     return cparams.n_seq_max;
 }
 
+uint32_t llama_context::superbatch_width() const {
+    if (!pp_superbatch || cparams.embeddings_nextn || cparams.cb_eval || !loras->empty() ||
+            std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool x) { return x; })) {
+        return 0;
+    }
+    return pp_superbatch;
+}
+
+uint32_t llama_context::moe_cache_graph_limit() const {
+    return moe_cache ? moe_cache->max_in_graph_tokens() : 64u;
+}
+
 uint32_t llama_context::n_threads() const {
     return cparams.n_threads;
 }
@@ -1258,6 +1441,7 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
+        clear_decode_slots(DECODE_CLEAR_MEMORY);
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
@@ -2026,6 +2210,7 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         return;
     }
 
+    clear_decode_slots(DECODE_CLEAR_LORA);
     loras.reset(new llama_adapter_loras());
 
     for (size_t i = 0; i < n_adapters; i ++) {
@@ -2078,7 +2263,130 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+static constexpr const char * decode_clear_names[] = {
+    "reserve", "memory", "lora", "training", "lease", "epoch", "realloc", "ineligible", "sampler", "failed",
+};
+
+void llama_context::count_decode_clear(decode_clear reason) {
+    static_assert(std::size(decode_clear_names) == DECODE_CLEAR_COUNT, "one name per reason");
+    if (decode_slots.empty() && !(decode_cacheable && gf_res_prev_active)) {
+        return; // nothing is lost
+    }
+    decode_stats.clears[reason]++;
+    if (llama_chonk_profile_enabled()) {
+        LLAMA_LOG_INFO("%s: ctx=%p reason=%s parked=%zu\n", __func__, (void *) this, decode_clear_names[reason], decode_slots.size());
+    }
+}
+
+void llama_context::log_decode_stats() const {
+    std::string clears;
+    for (int i = 0; i < DECODE_CLEAR_COUNT; ++i) {
+        if (decode_stats.clears[i] > 0) {
+            clears += std::string(" ") + decode_clear_names[i] + "=" + std::to_string(decode_stats.clears[i]);
+        }
+    }
+    if (decode_stats.hits + decode_stats.misses == 0 && clears.empty()) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: ctx=%p hits=%llu misses=%llu evicts=%llu clears:%s\n", __func__, (const void *) this,
+            (unsigned long long) decode_stats.hits, (unsigned long long) decode_stats.misses,
+            (unsigned long long) decode_stats.evicts, clears.empty() ? " none" : clears.c_str());
+}
+
+bool llama_context::select_decode_slot(llm_graph_params & params, bool leased) {
+    // Keep the original single-entry path for unsupported graphs. In particular
+    // never move a scheduler while a prefill lease owns its callbacks.
+    const uint64_t epoch = decode_epoch ? decode_epoch() : 0;
+    const bool eligible = !graph_reuse_disable && !leased && !cparams.pipeline_parallel &&
+            !cparams.training && !cparams.cb_eval && !cparams.moe_random_routing &&
+            params.res == gf_res_prev[1].get() && params.ubatch.n_tokens <= moe_cache_graph_limit() &&
+            (params.gtype == LLM_GRAPH_TYPE_DEFAULT || params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
+            epoch != UINT64_MAX;
+    if (epoch != decode_generation || (gf_res_prev_active && !ggml_backend_sched_can_reuse(sched.get()))) {
+        LLAMA_LOG_DEBUG("%s: ctx=%p rows=%u epoch=%llu->%llu sched_valid=%d parked=%zu\n", __func__,
+                (void *) this, params.ubatch.n_tokens, (unsigned long long) decode_generation,
+                (unsigned long long) epoch, ggml_backend_sched_can_reuse(sched.get()), decode_slots.size());
+    }
+    check_decode_generation(leased, epoch);
+
+    if (!graph_reuse_disable && gf_res_prev_active == params.res && params.res->can_reuse(params)) {
+        decode_stats.hits++;
+        return true;
+    }
+    decode_stats.misses += eligible; // until a parked graph matches
+
+    // Both input uploads and graph construction can overwrite the preceding
+    // graph's scratch. Also covers consecutive asynchronous llama_decode calls.
+    ggml_backend_sched_synchronize(sched.get());
+    if (!eligible || !decode_cacheable || gf_res_prev_active != params.res) {
+        clear_decode_slots(DECODE_CLEAR_INELIGIBLE);
+        decode_cacheable = eligible;
+        return false;
+    }
+
+    // build_sampling resets the shared chain and binds it to the new graph.
+    // Save the outgoing graph's bindings before another build can replace them.
+    std::vector<llama_sampler_graph_input> sampler_inputs;
+    for (const auto & entry : params.samplers) {
+        if (!llama_sampler_save_graph_inputs(entry.second, sampler_inputs)) {
+            clear_decode_slots(DECODE_CLEAR_SAMPLER);
+            decode_cacheable = eligible;
+            return false;
+        }
+    }
+    // A graph built without sampling did not bind the chain, which still points
+    // to the inputs of another parked graph.
+    const auto & inputs = gf_res_prev[1]->inputs;
+    if (std::none_of(inputs.begin(), inputs.end(), [](const llm_graph_input_ptr & input) {
+                return dynamic_cast<const llm_graph_input_sampling *>(input.get()) != nullptr;
+            })) {
+        sampler_inputs.clear();
+    }
+
+    // Compare the entire reuse contract (including KV padding, recurrent
+    // offsets and sampler outputs), never just the number of rows.
+    auto it = std::find_if(decode_slots.begin(), decode_slots.end(), [&](const decode_slot & slot) {
+        return ggml_backend_sched_can_reuse(slot.sched.get()) && slot.result->can_reuse(params);
+    });
+    const bool hit = it != decode_slots.end();
+    LLAMA_LOG_DEBUG("%s: ctx=%p rows=%u outputs=%u %s parked=%zu\n", __func__, (void *) this,
+            params.ubatch.n_tokens, params.n_outputs, hit ? "restore" : "build", decode_slots.size());
+    decode_slot next;
+    if (hit) {
+        decode_stats.hits++;
+        decode_stats.misses--;
+        next = std::move(*it);
+        decode_slots.erase(it);
+    } else {
+        // A fresh allocation plan cannot inherit a wider predecessor's offsets.
+        // The child references the very same generation-counted buffer pool.
+        next.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(),
+                backend_ptrs.size(), sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(next.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(next.sched.get(), sched_graph_realloc, this);
+        if (decode_slots.size() == decode_capacity - 1) {
+            decode_stats.evicts++;
+            next.result = std::move(decode_slots.front().result);
+            decode_slots.erase(decode_slots.begin());
+        } else {
+            next.result = std::make_unique<llm_graph_result>(params.res->get_max_nodes());
+        }
+    }
+    decode_slots.push_back({std::move(gf_res_prev[1]), std::move(sched), std::move(sampler_inputs)});
+    // can_reuse verified chain identity. Restore before set_inputs uploads
+    // logit_idxs, which SET_ROWS consumes as destination row numbers.
+    for (const auto & binding : next.sampler_inputs) {
+        *binding.field = binding.tensor;
+    }
+    gf_res_prev[1] = std::move(next.result);
+    sched = std::move(next.sched);
+    params.res = gf_res_prev[1].get();
+    params.sched = sched.get();
+    gf_res_prev_active = hit ? params.res : nullptr;
+    return hit;
+}
+
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool tree, const llama_chonk_proposal * proposal, bool superbatch) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2090,10 +2398,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    gparams.cparams.chonk_tree = tree;
+    gparams.mtp_proxy = proposal != nullptr;
+    // Zero-row logits still build padded sampler chains. Omit them only from this graph.
+    if (superbatch && n_outputs == 0) {
+        gparams.samplers.clear();
+    }
+
+    // One scheduler invocation owns both banks. Never reuse a graph across
+    // lease generations, including on a failed allocation or aborted compute.
+    chonk_pp::prefill_guard<llama_moe_cache> lease;
+    const int32_t prefill_seq  = (ubatch.n_seqs_unq == 1 && ubatch.n_tokens > 0 && ubatch.seq_id && ubatch.seq_id[0])
+        ? (int32_t) ubatch.seq_id[0][0] : -1;
+    const int32_t prefill_pos0 = (prefill_seq >= 0 && ubatch.pos) ? (int32_t) ubatch.pos[0] : -1;
+    const int32_t prefill_pos1 = (prefill_seq >= 0 && ubatch.pos) ? (int32_t) ubatch.pos[ubatch.n_tokens - 1] + 1 : -1;
+    if (moe_cache && gtype == LLM_GRAPH_TYPE_DEFAULT && model.arch == LLM_ARCH_NEMOCHONK &&
+            lease.begin(moe_cache.get(), sched.get(), ubatch.n_tokens,
+                !cparams.training && !cparams.cb_eval && !cparams.pipeline_parallel && loras->empty() &&
+                !cparams.moe_random_routing && ubatch.n_seqs_unq == 1 &&
+                (n_outputs <= 1 || cparams.embeddings_nextn),
+                prefill_seq, prefill_pos0, prefill_pos1)) {
+        gf_res_prev_active = nullptr;
+    }
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    const bool reuse = multi_shape ? select_decode_slot(gparams, lease.cache != nullptr || superbatch) :
+            !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get());
+    res = gparams.res;
+    if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2113,6 +2446,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             gf = nullptr;
         }
 
+        if (lease.cache && (!gf || !lease.cache->prepare_prefill(gf) ||
+                !ggml_backend_sched_alloc_graph(sched.get(), gf))) {
+            // No compute has run yet. Rebuild from the same inputs with normal copies.
+            lease.finish();
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            try {
+                gf = model.build_graph(gparams);
+            } catch (const std::exception & err) {
+                LLAMA_LOG_ERROR("%s: failed to build fallback graph: %s\n", __func__, err.what());
+                gf = nullptr;
+            }
+        }
+
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
         if (!gf) {
@@ -2121,8 +2468,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        if (!lease.cache && !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            clear_decode_slots(DECODE_CLEAR_FAILED);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
@@ -2131,7 +2479,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        // Streamed graphs and partial windows can differ from the reservation probe.
+        if (superbatch && ubatch.n_tokens > cparams.n_ubatch && !chonk_attention_on_gpu(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: refusing CPU attention in a wide graph\n", __func__);
+            clear_decode_slots(DECODE_CLEAR_FAILED); // the allocation can have replaced the shared compute buffers
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        if (multi_shape) {
+            // A new plan can grow or reset the shared pool. All parked plans
+            // belong to the same preceding generation.
+            const uint64_t epoch = decode_epoch ? decode_epoch() : 0;
+            if (epoch != decode_generation || (!decode_slots.empty() &&
+                    !ggml_backend_sched_can_reuse(decode_slots.back().sched.get()))) {
+                LLAMA_LOG_DEBUG("%s: ctx=%p rows=%u after alloc epoch=%llu->%llu parked=%zu sched_valid=%d\n",
+                        __func__, (void *) this, ubatch.n_tokens, (unsigned long long) decode_generation,
+                        (unsigned long long) epoch, decode_slots.size(),
+                        !decode_slots.empty() && ggml_backend_sched_can_reuse(decode_slots.back().sched.get()));
+                if (!decode_slots.empty()) {
+                    count_decode_clear(epoch != decode_generation ? DECODE_CLEAR_EPOCH : DECODE_CLEAR_REALLOC);
+                }
+                decode_slots.clear();
+                decode_generation = epoch;
+            }
+        }
+        gf_res_prev_active = lease.cache ? nullptr : res;
     }
 
     // set the input data for the input tensors
@@ -2140,13 +2512,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
+        if (res->t_proxy_ids) {
+            GGML_ASSERT(proposal && ggml_nbytes(res->t_proxy_ids) == sizeof(proposal->recent));
+            ggml_backend_tensor_set(res->t_proxy_ids, proposal->recent, 0, sizeof(proposal->recent));
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (lease.cache && !lease.cache->stage_layer(0)) {
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+    auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (!lease.finish() && status == GGML_STATUS_SUCCESS) {
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        clear_decode_slots(DECODE_CLEAR_FAILED);
         ret = status;
         return nullptr;
     }
@@ -2419,7 +2803,587 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+// 0 declines before ownership changes, 1 commits the prefix, negative aborts
+// without retry. The caller runs any remaining checkpoint rows normally.
+int llama_context::process_layer_prompt(llama_memory_context_ptr & tail) {
+#ifndef GGML_USE_CUDA
+    GGML_UNUSED(tail);
+    return 0;
+#else
+    const auto & batch = balloc->get_batch();
+    const auto n = balloc->get_n_tokens();
+    const auto outputs = balloc->get_n_outputs();
+    const auto & hp = model.hparams;
+    if (!moe_cache || model.arch != LLM_ARCH_NEMOCHONK || hp.n_layer() != 40 ||
+            hp.n_embd != 3072 || hp.dsv4_hc_mult != 3 || hp.indexer_top_k != 2048 ||
+            !model.dual_projections.empty() || model.mtp_hot || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            cparams.training || !cparams.causal_attn || !cparams.flash_attn || !cparams.offload_kqv ||
+            !cparams.fused_top_k_mask || !cparams.op_offload ||
+            cparams.pipeline_parallel || cparams.rs_replay || cparams.n_rs_seq > 3 || cparams.moe_random_routing || cparams.cb_eval ||
+            !chonk_pp::sweep_nextn(cparams.embeddings_nextn, cparams.embeddings_nextn_dev,
+                    chonk_pp::opt_in("CHONK_PP_SINGLE_SWEEP_MTP"), n, cparams.n_batch) || layer_inp_dev ||
+            cparams.n_seq_max != 1 || cparams.n_ctx > 36864 || n > cparams.n_ctx ||
+            !loras->empty() || batch.embd || !batch.token || outputs > 1 ||
+            !chonk_pp::single_prompt(n, batch.n_seq_id, batch.seq_id, batch.pos, 4096) ||
+            batch.pos[0] != 0 || memory->seq_pos_max(batch.seq_id[0][0]) >= 0 ||
+            (outputs && !batch.logits[n-1])) {
+        return 0;
+    }
+    const bool grouped = chonk_pp::grouped_sweep();
+    if (grouped && (hp.relu_clamp != 16.0f || cparams.ctx_other)) { return 0; }
+    const bool breakdown = chonk_pp::opt_in("CHONK_SWEEP_OP_BREAKDOWN");
+    int sample_gdp = -1, sample_mqa = -1;
+    int n_mqa = 0;
+    for (int il = 0; il < 40; ++il) {
+        int & sample = hp.is_recr(il) ? sample_gdp : sample_mqa;
+        if (il >= 2 && sample < 0) { sample = il; }
+        n_mqa += !hp.is_recr(il);
+        const auto & l = model.layers[il];
+        if (grouped && l.ffn_up_exps) {
+            if (!l.ffn_down_exps || !l.hc_moe_read || !l.ffn_norm || !l.ffn_gate_inp ||
+                l.ffn_gate_inp->ne[1] != 512 || l.ffn_up_exps->ne[0] != 768 || l.ffn_up_exps->ne[1] != 4096 ||
+                l.ffn_down_exps->ne[0] != 4096 || l.ffn_down_exps->ne[1] != 768) { return 0; }
+            for (auto * t : {l.ffn_up_exps, l.ffn_down_exps}) {
+                if (t->ne[2] != 512 || t->ne[3] != 1 || model.hdmd.rot.count(t) ||
+                    model.w_scales.get(t) || model.w_scales.get_input(t)) { return 0; }
+            }
+        }
+        if (cvec->tensor_for(il) || (model.layers[il].ffn_up_exps &&
+                (hp.n_expert_used(il) != 10 || hp.n_ff_exp(il) != 4096 || hp.moe_latent_size != 768))) { return 0; }
+    }
+    if (n_mqa != 8) { return 0; }
+    for (const char * key : {"CHONK_SM120_MXFP4_W4A4", "CHONK_SM120_MXFP4_W4A4_PREFILL_MIN"}) {
+        const char * v = std::getenv(key);
+        if (v && *v && std::strcmp(v, "0")) { return 0; }
+    }
+    const char * prec = std::getenv("GGML_CUDA_MMQ_PREC");
+    if (prec && std::strcmp(prec, "q8")) { return 0; }
+    auto * backend = moe_cache->sweep_backend();
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (!backend || !mem || !mem->get_mem_idx() || mem->get_kpool()) { return 0; }
+
+    const auto dev = ggml_backend_get_device(backend);
+    const bool nextn = cparams.embeddings_nextn_dev;
+    if (nextn && (!h_nextn_dev || !h_nextn_backend || h_nextn_dev_dev != dev || h_nextn_dev->ne[0] != hp.n_embd ||
+            cparams.embeddings_nextn_masked || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE)) { return 0; }
+    size_t avail = 0, total = 0;
+    ggml_backend_dev_memory(dev, &avail, &total);
+    constexpr uint64_t mb = chonk_pp::mib;
+    if (total < 22000*mb || avail > total) { return 0; }
+    const bool request_tc = chonk_pp::opt_in("CHONK_SM120A_MXFP4_TC");
+    const bool native = request_tc && grouped && ggml_cuda_sweep_sm120a_mxfp4_supported(backend);
+    if (request_tc && !native) {
+        static const bool reported = [] {
+            LLAMA_LOG_INFO("single_sweep CHONK_SM120A_MXFP4_TC requires grouped sweep, fusion and sm_120a build/device, keeping GGML_PREC_Q8\n");
+            return true;
+        }();
+        (void) reported;
+    }
+    const size_t q8_bytes = ggml_cuda_sweep_q8_bytes(backend);
+    const bool mx = q8_bytes && chonk_pp::opt_in("CHONK_PREFILL_Q8_MXFP8_TC");
+    const uint64_t cap = total >= 31000*mb ? 30078*mb : q8_bytes ? 18432*mb : 21886*mb;
+    // Current use includes resident experts, weights, KV, scheduler and other
+    // processes. Do not double charge the two banks carved from that pool.
+    if (total-avail > cap) { return 0; }
+    const uint64_t fixed = total-avail + chonk_pp::sweep_headroom + q8_bytes;
+    const auto plan = chonk_pp::layer_plan::make(n, cparams.n_ubatch, cap, fixed, outputs != 0, grouped);
+    if (!plan.width) {
+        LLAMA_LOG_WARN("single_sweep declined rows=%u tile=%u fixed=%" PRIu64 " cap=%" PRIu64 "\n",
+            n, cparams.n_ubatch, fixed, cap);
+        return 0;
+    }
+
+    ggml_context_ptr ctx(ggml_init({8*ggml_tensor_overhead(), nullptr, true}));
+    if (!ctx) { return 0; }
+    auto * streams = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 3, int64_t(plan.width)*3072);
+    ggml_set_name(streams, "sweep_streams");
+    const auto scratch_bytes = plan.scratch_bytes() + q8_bytes;
+    auto * scratch = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, scratch_bytes);
+    auto * cells = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 32768);
+    auto * state = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    auto * error = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    llm_sweep_routes routes;
+    if (grouped) {
+        routes.latent = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 768, plan.width);
+        routes.ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 10, plan.width);
+        routes.weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 10, plan.width);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) > plan.extra_bytes() + q8_bytes) { return 0; }
+
+    // Recheck device-wide use after allocation, still before cache ownership.
+    size_t free_after = 0, total_after = 0;
+    ggml_backend_dev_memory(dev, &free_after, &total_after);
+    if (total_after != total || free_after > total ||
+            total-free_after > cap-chonk_pp::sweep_headroom) { return 0; }
+
+    // The slots of the GDP overlap are optional: without them every layer takes the serial path.
+    chonk_pp::gdp_slots gdp_slots;
+    ggml_context_ptr gdp_ctx;
+    ggml_backend_buffer_ptr gdp_buf;
+    llm_graph_result_ptr gdp_res;
+    if (chonk_pp::opt_in("CHONK_GDP3_STREAM_OVERLAP")) {
+        const chonk_pp::gdp_overlap_config config = {
+            grouped, hp.ssm_gdp_compact_state,
+            chonk_pp::opt_in("CHONK_GDP3_FUSE_CONV_COPY") || chonk_pp::opt_in("CHONK_GDP3_FUSE_NORM"),
+            chonk_pp::opt_in("CHONK_GDP3_V2"), cparams.chonk_tree,
+            hp.ssm_d_state, hp.ssm_n_group ? hp.ssm_d_inner/hp.ssm_n_group : 0, hp.ssm_n_group,
+            hp.ssm_householder_count, hp.ssm_d_conv,
+            cparams.n_ubatch, cparams.n_rs_seq, mem->get_mem_recr()->stride,
+        };
+        const char * declined = chonk_pp::gdp_overlap_declined(config);
+        if (!declined && !ggml_cuda_sweep_gdp_overlap_supported(backend)) { declined = "needs the CUDA MMA kernel"; }
+        if (!declined && !chonk_pp::gdp_overlap_fits(plan.extra_bytes(), plan.physical, cap, fixed)) {
+            declined = "the slots do not fit";
+        }
+        if (!declined) {
+            gdp_ctx.reset(ggml_init({5*ggml_tensor_overhead(), nullptr, true}));
+            if (gdp_ctx) {
+                gdp_slots = chonk_pp::gdp_slots::make(gdp_ctx.get(), plan.physical);
+                gdp_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(gdp_ctx.get(), ggml_backend_dev_buffer_type(dev)));
+            }
+            ggml_backend_dev_memory(dev, &free_after, &total_after);
+            if (!gdp_buf || total_after != total || free_after > total ||
+                    total-free_after > cap-chonk_pp::sweep_headroom) {
+                declined = "the slots could not be allocated";
+                gdp_buf.reset();
+                gdp_slots = {};
+            } else {
+                gdp_res.reset(new llm_graph_result(graph_max_nodes()));
+            }
+        }
+        if (declined) { LLAMA_LOG_WARN("single_sweep CHONK_GDP3_STREAM_OVERLAP ignored: %s\n", declined); }
+    }
+    const size_t gdp_bytes = gdp_buf ? ggml_backend_buffer_get_size(gdp_buf.get()) : 0;
+
+    // Prepare KV and indexer ownership once. Each tile keeps its own padded
+    // prefix length and cell indices. The GDP head is stationary in one slot.
+    balloc->split_reset();
+    std::vector<llama_ubatch> batches;
+    for (uint32_t w = 0; w < plan.rows; w += plan.width) {
+        for (uint32_t i = 0; i < plan.tiles(w); ++i) {
+            auto r = plan.tile(i, w);
+            auto ub = balloc->split_equal(r.count, true, 0);
+            if (ub.n_tokens != r.count || ub.n_seqs != 1 || ub.attn_scope || ub.pos[0] != int(r.start)) {
+                return 0;
+            }
+            batches.emplace_back(std::move(ub));
+        }
+    }
+    if (plan.tail) {
+        auto ub = balloc->split_equal(plan.tail, true, 0);
+        if (ub.n_tokens != plan.tail || ub.attn_scope) { return 0; }
+        batches.emplace_back(std::move(ub));
+    }
+    auto slots = mem->get_mem_attn()->prepare(batches);
+    if (slots.size() != batches.size()) { return 0; }
+    std::vector<llama_memory_context_ptr> tiles;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto & s = slots[i];
+        if (s.strm.size() != 1 || s.strm[0] != 0 || !s.is_contiguous() ||
+                s.idxs[0][0] != uint32_t(batches[i].pos[0])) { return 0; }
+        llama_kv_cache::slot_info_vec_t one{s};
+        tiles.emplace_back(new llama_memory_hybrid_idx_context(mem, one, one, {batches[i]}));
+    }
+    if (!mem->get_mem_recr()->prepare(batches)) { return 0; }
+
+    // The sweep resets this scheduler and its graph arena, and takes the compute buffers that parked graphs share.
+    clear_decode_slots(DECODE_CLEAR_LEASE);
+    GGML_ASSERT(decode_slots.empty());
+
+    auto * res = get_gf_res_prev();
+    bool leased = false, applied = false, arena = false;
+    std::vector<int64_t> indices(32768);
+    for (uint32_t i = 0; i < plan.rows; ++i) { indices[i] = i; }
+    int32_t state_id = 0, invalid = 0;
+    size_t h2d = 0, d2d = 0, launches = 0;
+    double ms[GGML_SWEEP_STAGES] = {}, alloc_ms = 0, build_ms = 0, restore_ms = 0;
+    ggml_sweep_timer * timer = nullptr;
+    uint32_t builds = 0, grouped_layers = 0;
+    size_t peak = 0, dispatched = 0;
+    ggml_sweep_copies copies{};
+    size_t quant_hits = 0, tc_launches = 0, tc_weights = 0;
+    bool sampling = false;
+    ggml_sweep_gdp * gdp_stream = nullptr;
+    auto close = [&]() {
+        if (sampling) { ggml_cuda_sweep_sample_end(-1, 0, ""); sampling = false; }
+        const bool joined = ggml_cuda_sweep_gdp_free(gdp_stream);
+        gdp_stream = nullptr;
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_sched_sweep_copies(sched.get(), nullptr);
+        const bool timed = !timer || ggml_cuda_sweep_timer_end(timer, ms);
+        timer = nullptr;
+        const auto restore = ggml_time_us();
+        const bool ok = !leased || moe_cache->end_single_sweep_prefill(h2d, d2d);
+        restore_ms += (ggml_time_us()-restore)/1000.0;
+        size_t bytes = 0, calls = 0;
+        if (arena) { ggml_cuda_sweep_q8_stats(&quant_hits, &tc_launches, &tc_weights); }
+        const bool empty = !arena || ggml_cuda_sweep_end(backend, &bytes, &calls);
+        arena = false;
+        peak = std::max(peak, bytes);
+        dispatched += calls;
+        leased = false;
+        ggml_backend_sched_reset(sched.get());
+        res->reset();
+        if (gdp_res) { gdp_res->reset(); }
+        gf_res_prev_active = nullptr;
+        return ok && empty && timed && joined;
+    };
+    auto fail = [&](int il, size_t tile, bool cancelled = false) {
+        close();
+        if (applied) {
+            memory->clear(true);
+            LLAMA_LOG_ERROR("single_sweep %s layer=%d tile=%zu, invalidated fresh sequence\n",
+                    cancelled ? "cancelled" : "aborted", il, tile);
+        }
+        return chonk_pp::sweep_stopped(cancelled, applied);
+    };
+    // After the 40 layers, one more pass over the streams writes the rows of the MTP drafter.
+    const int n_stage = 40 + int(nextn);
+    size_t first = 0;
+    int il = -1;
+    uint32_t count = 0, fa = 0, indexer = 0, mmq = 0, gdp = 0, hc_fused = 0, gdp_overlapped = 0;
+
+    // One GDP pass of the window at row w with the kernel on gdp_stream, see chonk-prefill.h. On false, `at` is
+    // the failed tile.
+    struct gdp_graph {
+        llm_graph_result * res;
+        chonk_pp::gdp_stage stage;
+        ggml_cgraph * gf = nullptr;
+        chonk_pp::sweep_views views;
+        chonk_pp::gdp_slot_views slots;
+        uint32_t rows = 0; // of the held graph, 0 without one
+    };
+    auto overlap_pass = [&](uint32_t w, uint32_t nt, bool split, bool sampled, size_t & at, bool & cancelled) {
+        auto * states = static_cast<llama_memory_hybrid_idx_context *>(tiles[first].get())->get_recr()->get_s_l(il);
+        gdp_graph pre{res, chonk_pp::GDP_STAGE_PRE}, post{gdp_res.get(), chonk_pp::GDP_STAGE_POST};
+        auto launch = [&](gdp_graph & g, uint32_t i, int slot) {
+            at = first+i;
+            auto * m = static_cast<llama_memory_hybrid_idx_context *>(tiles[at].get());
+            const auto & ub = m->get_ubatch();
+            const auto offset = plan.tile(i,w).start-w;
+            const bool held = g.rows == ub.n_tokens;
+            if (held) {
+                if (!g.views.bind(offset)) { return false; }
+                g.slots.bind(slot);
+            } else {
+                const auto before = ggml_time_us();
+                const bool first_stage = g.stage == chonk_pp::GDP_STAGE_PRE;
+                g.rows = 0;
+                ggml_backend_sched_reset(sched.get());
+                g.res->reset();
+                auto params = graph_params(g.res, ub, m, LLM_GRAPH_TYPE_DEFAULT);
+                params.samplers.clear();
+                params.n_outputs = 0;
+                params.cparams.fused_kv_rows = false;
+                params.sweep_streams = streams;
+                params.sweep_layer = il;
+                params.sweep_offset = offset;
+                params.sweep_cells = cells;
+                params.sweep_state = state;
+                params.sweep_gdp = {gdp_slots, slot, g.stage};
+                if (split && first_stage) { params.routes = routes; }
+                auto * gf = g.gf = model.build_graph(params);
+                build_ms += (ggml_time_us() - before)/1000.0;
+                ++builds;
+                if (!gf || m->get_recr()->get_head() != uint32_t(state_id)) { return false; }
+                for (int k = 0; k < ggml_graph_n_nodes(gf); ++k) {
+                    auto * node = ggml_graph_node(gf, k);
+                    if (node->op == GGML_OP_CUSTOM) {
+                        if (!ggml_backend_supports_op(backend, node)) { return false; }
+                        ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+                    }
+                    if (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_FLASH_ATTN_EXT ||
+                        node->op == GGML_OP_GATED_DELTA_PRODUCT || node->op == GGML_OP_GATED_DELTA_NET) { return false; }
+                }
+                // The first tile of the prompt has to clear the state before the kernel reads it.
+                const bool clears = first_stage && ub.pos[0] == 0;
+                chonk_pp::gdp_graph_sources sources;
+                sources.take(gf);
+                if (chonk_pp::gdp_clears_state(gf, states, state_id) != clears || !chonk_pp::hc_ordered(gf, streams) ||
+                        !chonk_pp::gdp_stage_ordered(gf, g.stage, streams, states, gdp_slots, slot) ||
+                        !ggml_backend_sched_alloc_graph(sched.get(), gf)) { return false; }
+                for (int k = 0; k < ggml_graph_n_nodes(gf); ++k) {
+                    auto * node = ggml_graph_node(gf, k);
+                    if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(node) || chonk_pp::gdp_view_op(node)) { continue; }
+                    if (ggml_backend_sched_get_tensor_backend(sched.get(), node) != backend) {
+                        LLAMA_LOG_ERROR("single_sweep unexpected placement: %s %s\n", node->name, ggml_op_name(node->op));
+                        return false;
+                    }
+                }
+                if (!clears && i+1 < nt && ggml_backend_sched_get_n_splits(sched.get()) == 1 && sources.unchanged(gf) &&
+                        g.views.capture(gf, streams, routes.latent, routes.ids, routes.weights, offset, ub.n_tokens) &&
+                        g.slots.capture(gf, gdp_slots, slot)) {
+                    g.rows = ub.n_tokens;
+                }
+                alloc_ms += (ggml_time_us()-before)/1000.0;
+            }
+            cancelled = abort_callback && abort_callback(abort_callback_data);
+            if (cancelled) { return false; }
+            // The scheduler only knows its last graph. A held one is a single split without copies.
+            const auto status = held ? ggml_backend_graph_compute_async(backend, g.gf) : graph_compute(g.gf, true);
+            cancelled = status == GGML_STATUS_ABORTED;
+            if (status != GGML_STATUS_SUCCESS) { return false; }
+            ++count;
+            hc_fused += g.res->sweep_hc;
+            return true;
+        };
+        chonk_pp::gdp_overlap_ops ops;
+        ops.begin = [&](uint32_t i) {
+            at = first+i;
+            if (!sampled || (at != 0 && (w + plan.width < plan.rows || i+1 != nt))) { return true; }
+            return sampling = ggml_cuda_sweep_sample_begin(backend);
+        };
+        ops.end = [&](uint32_t i) {
+            if (!sampling) { return true; }
+            sampling = false;
+            // One step of the loop: this tile on the second stream, the output stage of the previous tile and, in the
+            // last step, also of this one.
+            return ggml_cuda_sweep_sample_end(il, first+i, "gdp_overlap");
+        };
+        ops.pre  = [&](uint32_t i, int slot) { return launch(pre, i, slot); };
+        ops.post = [&](uint32_t i, int slot) { return launch(post, i, slot); };
+        ops.ready = [&](int slot) { return ggml_cuda_sweep_gdp_ready(gdp_stream, slot); };
+        ops.wait  = [&](int slot) { return ggml_cuda_sweep_gdp_wait(gdp_stream, slot); };
+        ops.gdp = [&](uint32_t i, int slot) {
+            const int64_t rows = plan.tile(i,w).count;
+            auto * conv = chonk_pp::gdp_slots::data(gdp_slots.conv, slot);
+            const ggml_sweep_gdp_tile tile = {
+                conv, conv + chonk_pp::gdp_qk*rows, conv + chonk_pp::gdp_qk*(1 + 3)*rows,
+                chonk_pp::gdp_slots::data(gdp_slots.g, slot), chonk_pp::gdp_slots::data(gdp_slots.beta, slot),
+                chonk_pp::gdp_slots::data(gdp_slots.out, slot),
+                reinterpret_cast<float *>(static_cast<char *>(states->data) + state_id*states->nb[1]), int(rows),
+            };
+            if (!ggml_cuda_sweep_gdp_launch(gdp_stream, slot, &tile)) { return false; }
+            ++gdp;
+            ++gdp_overlapped;
+            return true;
+        };
+        return chonk_pp::gdp_overlap_run(nt, ops);
+    };
+    const size_t sparse_before = ggml_cuda_sparse_fa_launch_count();
+    const size_t mma_before = ggml_cuda_gdp_mma_launch_count();
+    const int64_t start = ggml_time_us();
+    try {
+        for (uint32_t w = 0; w < plan.rows; w += plan.width) {
+            const auto nt = plan.tiles(w);
+            const auto width = std::min(plan.rows-w, plan.width);
+            leased = moe_cache->begin_single_sweep_prefill(sched.get(), width, grouped ? 1 : nt);
+            if (!leased) { return fail(-1, first); }
+            arena = ggml_cuda_sweep_begin(backend, scratch->data, scratch_bytes);
+            if (!arena) { return fail(-1, first); }
+            // Check each scheduled graph against the existing compute allocation.
+            ggml_backend_sched_sweep_copies(sched.get(), &copies);
+            gf_res_prev_active = nullptr;
+            for (uint32_t i = 0; i < nt; ++i) {
+                applied = true;
+                if (!tiles[first+i]->apply()) { return fail(-1, first+i); }
+            }
+            auto * rc = static_cast<llama_memory_hybrid_idx_context *>(tiles[first].get())->get_recr();
+            if (rc->get_n_rs() != 1 || rc->s_copy(0) != int(rc->get_head())) { return fail(-1, first); }
+            state_id = rc->get_head();
+            if (gdp_buf && nt >= 2) {
+                gdp_stream = ggml_cuda_sweep_gdp_new(backend);
+                if (!gdp_stream) { LLAMA_LOG_WARN("single_sweep GDP overlap: no second stream, keeping the serial path\n"); }
+            }
+            const auto overlaps = [&](bool split) {
+                const auto & l = model.layers[il];
+                const auto * s = rc->get_s_l(il);
+                return gdp_stream && (split || !l.hc_moe_read) &&
+                       l.ssm_conv1d->type == GGML_TYPE_F32 && ggml_is_contiguous(l.ssm_conv1d) &&
+                       s->type == GGML_TYPE_F32 && s->ne[0] == chonk_pp::gdp_state && s->buffer &&
+                       ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(s->buffer));
+            };
+            timer = ggml_cuda_sweep_timer_new(backend);
+            if (!timer || !moe_cache->prime_single_sweep()) { return fail(-1, first); }
+            // These sources outlive the window drain. Every tile reads a device
+            // view of the validated contiguous KV range or the stationary cell.
+            ggml_backend_tensor_set_async(backend, cells, indices.data(), 0, plan.rows*sizeof(int64_t));
+            ggml_backend_tensor_set_async(backend, state, &state_id, 0, sizeof(state_id));
+            ggml_backend_tensor_set_async(backend, error, &invalid, 0, sizeof(invalid));
+            for (il = -1; il < n_stage; ++il) {
+                if (q8_bytes) { ggml_cuda_sweep_q8_layer(); }
+                const bool head = il == 40;
+                if (head && w == 0 && ev_h_nextn_read_recorded) {
+                    // do not overwrite rows the drafter has not consumed yet, decode() records the write
+                    ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+                }
+                const bool routed = il >= 0 && !head && model.layers[il].ffn_up_exps;
+                const bool split = grouped && routed;
+                if (routed && !split && !moe_cache->wait_single_sweep(il)) { return fail(il, first); }
+                const bool sampled = breakdown && il >= 0 && (il == sample_gdp || il == sample_mqa);
+                for (int pass = 0; pass <= int(split); ++pass) {
+                    const bool join = pass != 0;
+                    const bool attn = il >= 0 && !head && !join && !hp.is_recr(il);
+                    if (join) {
+                        const void * up = nullptr, * down = nullptr;
+                        if (!ggml_cuda_sweep_stamp(timer, GGML_SWEEP_ROUTED) || !moe_cache->wait_single_sweep(il) ||
+                            !moe_cache->sweep_weights(il, up, down)) { return fail(il, first); }
+                        const bool sample = sampled && (w == 0 || w + width == plan.rows);
+                        if (sample && !(sampling = ggml_cuda_sweep_sample_begin(backend))) { return fail(il, first); }
+                        if (!ggml_cuda_sweep_grouped(backend, up, down, static_cast<float *>(routes.latent->data),
+                                static_cast<int *>(routes.ids->data), static_cast<float *>(routes.weights->data),
+                                width, native, static_cast<int *>(error->data), &launches) ||
+                            !moe_cache->consume_single_sweep(il) || !ggml_cuda_sweep_stamp(timer, GGML_SWEEP_ROUTED)) {
+                            return fail(il, first);
+                        }
+                        if (sample) {
+                            sampling = false;
+                            if (!ggml_cuda_sweep_sample_end(il, first, "routed")) { return fail(il, first); }
+                        }
+                        ++grouped_layers;
+                    }
+                    const int stage = il < 0 ? GGML_SWEEP_EMBED : join || head ? GGML_SWEEP_SHARED :
+                                      attn ? GGML_SWEEP_MQA : GGML_SWEEP_GDP;
+                    if (!ggml_cuda_sweep_stamp(timer, stage)) { return fail(il, first); }
+                    if (stage == GGML_SWEEP_GDP && overlaps(split)) {
+                        size_t at = first;
+                        bool cancelled = false;
+                        if (!overlap_pass(w, nt, split, sampled, at, cancelled)) { return fail(il, at, cancelled); }
+                        // The last output stage waited for the last kernel, so this covers both streams.
+                        if (!ggml_cuda_sweep_stamp(timer, stage)) { return fail(il, first); }
+                        continue;
+                    }
+                    ggml_cgraph * gf = nullptr;
+                    chonk_pp::sweep_views views;
+                    uint32_t prev_rows = 0;
+                    int pairs = 0, scores = 0, masks = 0, flash = 0, recurrent = 0, causal = 0, hc_ops = 0;
+                    for (uint32_t i = 0; i < nt; ++i) {
+                        const size_t it = first+i;
+                        auto * m = static_cast<llama_memory_hybrid_idx_context *>(tiles[it].get());
+                        const auto & ub = m->get_ubatch();
+                        // MQA prefix lengths change per tile. GDP tile zero also
+                        // has a distinct history clear. Reuse only one CUDA split
+                        // with no host inputs or changing state addresses.
+                        const auto offset = plan.tile(i,w).start-w;
+                        if (gf && prev_rows == ub.n_tokens) {
+                            if (!views.bind(offset)) { return fail(il, it); }
+                        } else {
+                            const auto before = ggml_time_us();
+                            ggml_backend_sched_reset(sched.get());
+                            res->reset();
+                            auto params = graph_params(res, ub, m, LLM_GRAPH_TYPE_DEFAULT);
+                            params.samplers.clear();
+                            params.n_outputs = 0;
+                            params.cparams.fused_kv_rows = false;
+                            params.sweep_streams = streams;
+                            params.sweep_layer = il;
+                            params.sweep_offset = offset;
+                            params.sweep_cells = cells;
+                            params.sweep_state = state;
+                            if (split) {
+                                params.routes = routes;
+                                params.routes.join = join;
+                            }
+                            gf = model.build_graph(params);
+                            // alloc_ms includes scheduler waits. Time host graph construction separately.
+                            build_ms += (ggml_time_us() - before)/1000.0;
+                            ++builds;
+                            if (!gf) { return fail(il, it); }
+                            pairs = scores = masks = flash = recurrent = causal = 0;
+                            hc_ops = res->sweep_hc;
+                            for (int k = 0; k < ggml_graph_n_nodes(gf); ++k) {
+                                auto * node = ggml_graph_node(gf, k);
+                                if ((il < 0 && node->op == GGML_OP_REPEAT) || node->op == GGML_OP_CUSTOM) {
+                                    if (!ggml_backend_supports_op(backend, node)) { return fail(il, it); }
+                                    ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+                                }
+                                if (node->op == GGML_OP_MUL_MAT_ID) {
+                                    if (node->src[0]->type != GGML_TYPE_MXFP4 ||
+                                            std::strncmp(node->src[0]->name, "prefill.", 8) ||
+                                            !ggml_prec_set_src(node, GGML_PREC_Q8, 1)) { return fail(il, it); }
+                                    ++pairs;
+                                }
+                                scores += node->op == GGML_OP_LIGHTNING_INDEXER;
+                                masks += node->op == GGML_OP_TOP_K_MASK;
+                                if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[8]) {
+                                    if (!ggml_backend_supports_op(backend, node)) { return fail(il, it); }
+                                    ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+                                    ++masks;
+                                }
+                                flash += node->op == GGML_OP_FLASH_ATTN_EXT;
+                                recurrent += node->op == GGML_OP_GATED_DELTA_PRODUCT || node->op == GGML_OP_GATED_DELTA_NET;
+                                causal += node->op == GGML_OP_CUSTOM && !std::strcmp(node->name, "chonk_sweep_causal");
+                            }
+                            const bool sparse = attn && m->get_attn()->get_n_kv() > 2048;
+                            if (pairs != 2*int(routed && !split) || scores != int(sparse) || masks != scores ||
+                                    flash != int(attn) || causal != flash || recurrent != int(il >= 0 && !attn && !join && !head) ||
+                                    !chonk_pp::hc_ordered(gf, streams) || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                                return fail(il, it);
+                            }
+                            // Check every scheduled tile, including partial tiles after replanning.
+                            for (int k = 0; k < ggml_graph_n_nodes(gf); ++k) {
+                                auto * node = ggml_graph_node(gf, k);
+                                if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(node) ||
+                                        node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                                        node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_PERMUTE ||
+                                        (il < 0 && node->op == GGML_OP_GET_ROWS)) { continue; }
+                                if (ggml_backend_sched_get_tensor_backend(sched.get(), node) != backend) {
+                                    LLAMA_LOG_ERROR("single_sweep unexpected placement: %s %s\n", node->name, ggml_op_name(node->op));
+                                    return fail(il, it);
+                                }
+                            }
+                            prev_rows = 0;
+                            if (!attn && !head && il >= 0 && (join || w || i) && i+1 < nt &&
+                                ggml_backend_sched_get_n_splits(sched.get()) == 1 &&
+                                views.capture(gf, streams, routes.latent, routes.ids, routes.weights, offset, ub.n_tokens)) {
+                                prev_rows = ub.n_tokens;
+                            }
+                            alloc_ms += (ggml_time_us()-before)/1000.0;
+                        }
+                        if (il < 0) { res->set_inputs(&ub); }
+                        if (sampled && (it == 0 || (w + width == plan.rows && i+1 == nt))) {
+                            sampling = ggml_cuda_sweep_sample_begin(backend);
+                            if (!sampling) { return fail(il, it); }
+                        }
+                        if (abort_callback && abort_callback(abort_callback_data)) { return fail(il, it, true); }
+                        const auto status = graph_compute(gf, true);
+                        if (status == GGML_STATUS_ABORTED) { return fail(il, it, true); }
+                        if (status != GGML_STATUS_SUCCESS ||
+                            (routed && !split && !moe_cache->consume_single_sweep(il))) { return fail(il, it); }
+                        if (sampling) {
+                            sampling = false;
+                            if (!ggml_cuda_sweep_sample_end(il, it, attn ? "mqa" : join ? "join" : "gdp")) { return fail(il, it); }
+                        }
+                        ++count;
+                        fa += flash;
+                        indexer += scores;
+                        mmq += pairs;
+                        gdp += recurrent;
+                        hc_fused += hc_ops;
+                    }
+                    if (!ggml_cuda_sweep_stamp(timer, stage)) { return fail(il, first); }
+                }
+            }
+            first += nt;
+            const bool drained = close();
+            ggml_backend_dev_memory(dev, &free_after, &total_after);
+            ggml_backend_tensor_get(error, &invalid, 0, sizeof(invalid));
+            if (!drained || invalid || dispatched != mmq+launches || total_after != total ||
+                    free_after > total || total-free_after > cap) { return fail(il, first); }
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("single_sweep exception: %s\n", e.what());
+        return fail(il, first);
+    }
+    if (plan.tail) { tail = std::move(tiles.back()); }
+    LLAMA_LOG_WARN("single_sweep rows=%u width=%u tile=%u tail=%u graphs=%u cuda_fa=%u cuda_indexer=%u "
+        "cuda_gdp=%u q8_routed_nodes=%u q8_dispatches=%zu mxfp4_tc_dispatches=%zu scratch_peak=%zu device_used_at_drain=%zu scheduler_weights=%zu ordinary_experts=%zu budget=%" PRIu64 " cap=%" PRIu64 " prefix_ms=%.3f "
+        "grouped=%d grouped_layers=%u builds=%u embed_ms=%.3f mixer_ms=%.3f routed_ms=%.3f shared_ms=%.3f alloc_ms=%.3f "
+        "restore_ms=%.3f h2d_bytes=%zu d2d_bytes=%zu gdp_ms=%.3f mqa_ms=%.3f host_build_ms=%.3f gdp_mma_launches=%zu sparse_fa_launches=%zu q8_quant_cache_hits=%zu int8_tc_launches=%zu int8_weight_conversions=%zu mxfp8_tc_launches=%zu mxfp8_weight_conversions=%zu nextn_rows=%u hc_fused=%u gdp_overlap=%d gdp_overlap_launches=%u gdp_overlap_bytes=%zu\n",
+        plan.rows, plan.width, plan.physical, plan.tail, count, fa, indexer, gdp, mmq, native ? dispatched-launches : dispatched, native ? launches : 0, peak, total-free_after, copies.host_weights, copies.expert_weights,
+        fixed+plan.extra_bytes()+gdp_bytes, cap, (ggml_time_us()-start)/1000.0,
+        grouped, grouped_layers, builds, ms[GGML_SWEEP_EMBED], ms[GGML_SWEEP_GDP] + ms[GGML_SWEEP_MQA],
+        ms[GGML_SWEEP_ROUTED], ms[GGML_SWEEP_SHARED], alloc_ms, restore_ms, h2d, d2d,
+        ms[GGML_SWEEP_GDP], ms[GGML_SWEEP_MQA], build_ms, ggml_cuda_gdp_mma_launch_count() - mma_before,
+        ggml_cuda_sparse_fa_launch_count() - sparse_before, quant_hits, mx ? 0 : tc_launches, mx ? 0 : tc_weights,
+        mx ? tc_launches : 0, mx ? tc_weights : 0,
+        nextn ? plan.rows : 0, hc_fused, int(gdp_overlapped > 0), gdp_overlapped, gdp_bytes);
+    return 1;
+#endif
+}
+
+int llama_context::decode(const llama_batch_ext & batch_inp, bool tree, llama_chonk_proposal * proposal) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2556,8 +3520,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+    uint32_t split_width = cparams.n_ubatch;
+    const auto & batch = balloc->get_batch();
+    const char * trace_env = std::getenv("LLAMA_MOE_PREFILL_TRACE");
+    const bool trace_pp = moe_cache && (chonk_pp::single_sweep() || (trace_env && !std::strcmp(trace_env, "1"))) &&
+            (n_tokens_all >= 128 || n_tokens_all == 4);
+    const auto pp_start = trace_pp ? ggml_time_us() : 0;
+    const auto bulk0 = trace_pp ? moe_cache->prefill_counts() : llama_moe_cache::prefill_totals{};
+    const auto full0 = trace_pp ? ggml_backend_sched_weight_bytes(sched.get()) : 0;
+    const auto h0 = ordinary_h2d, d0 = ordinary_d2d;
+    int swept = 0;
+    if (chonk_pp::single_sweep() && !tree && !proposal && !embd_all && !has_state_row && !has_embd_row &&
+            !balloc->has_spans() && n_tokens_all >= 4096 && n_outputs_all <= 1) {
+        swept = process_layer_prompt(mctx);
+        if (swept < 0 || swept == 2) { return swept; } // failed or cancelled
+        if (!swept) { LLAMA_LOG_INFO("single_sweep declined, using legacy decode\n"); }
+    }
+    const uint32_t width = chonk_pp::prompt_width(split_width, superbatch_width(), has_samplers, n_outputs_all);
+    if (!swept && width > split_width && !embd_all && !tree && !proposal && !balloc->has_spans() &&
+            !has_state_row && !has_embd_row && !batch.embd &&
+            chonk_pp::single_prompt(n_tokens_all, batch.n_seq_id, batch.seq_id, batch.pos)) {
+        split_width = width;
+        LLAMA_LOG_INFO("%s: NemoChonk superbatch tokens=%u width=%u indexer_tile=%u\n",
+                __func__, n_tokens_all, split_width, cparams.n_ubatch);
+    }
+
+    while (!swept) {
+        mctx = memory->init_batch(*balloc, split_width, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2599,8 +3588,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    const auto pp_outputs = trace_pp ? ggml_time_us() : 0;
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
+        if (swept) { memory->clear(true); }
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -2647,7 +3638,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
+    int64_t extraction_us = 0;
+    while (mctx) {
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -2668,9 +3660,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (tree && (ubatch.n_tokens != 4 || ubatch.n_seqs != 1 || n_outputs != 4)) return -1;
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, tree, proposal,
+                split_width > cparams.n_ubatch);
 
         if (!res) {
+            if (swept) { memory->clear(true); }
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2706,6 +3701,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
+        const auto extraction_start = trace_pp ? ggml_time_us() : 0;
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
@@ -2824,11 +3820,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
-        if (has_samplers) {
+        if (res->t_proxy_out) {
+            GGML_ASSERT(proposal && n_outputs == 1 && !t_logits);
+            auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_proxy_out);
+            ggml_backend_tensor_get_async(backend, res->t_proxy_out, proposal->result, 0, sizeof(proposal->result));
+            ggml_backend_synchronize(backend);
+        } else if (has_samplers && n_outputs > 0) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+            if (auto * ids = res->t_sampled_batch) {
+                GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+                GGML_ASSERT(ggml_nelements(ids) == n_outputs && sampling.sampled.has_data());
+                GGML_ASSERT((size_t) n_outputs_prev + n_outputs <= sampling.sampled.size);
+                auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), ids);
+                ggml_backend_tensor_get_async(backend, ids, sampling.sampled.data + n_outputs_prev, 0, ggml_nbytes(ids));
+            } else {
+                copy_tensor_async_rows(res->t_sampled, sampling.sampled, 1, n_outputs_prev, sched.get());
+            }
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -2836,7 +3845,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-    } while (mctx->next());
+        if (trace_pp) { extraction_us += ggml_time_us()-extraction_start; }
+        if (!mctx->next()) { break; }
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -2912,6 +3923,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    if (trace_pp) {
+        const auto bulk = moe_cache->prefill_counts();
+        const auto now = ggml_time_us();
+        LLAMA_LOG_INFO("PREFILL_DECODE rows=%u swept=%d staged=%zu bulk_h2d=%zu bulk_d2d=%zu "
+            "ordinary_h2d=%zu ordinary_d2d=%zu scheduler_weights=%zu join_ms=%.3f ids_ms=%.3f "
+            "host_ms=%.3f legacy_host_ms=%.3f output_enqueue_ms=%.3f\n",
+            n_tokens_all, swept, bulk.layers-bulk0.layers, bulk.h2d-bulk0.h2d, bulk.d2d-bulk0.d2d,
+            ordinary_h2d-h0, ordinary_d2d-d0, ggml_backend_sched_weight_bytes(sched.get())-full0,
+            bulk.joins_ms-bulk0.joins_ms, bulk.ids_ms-bulk0.ids_ms, (now-pp_start)/1000.0, (now-pp_outputs-extraction_us)/1000.0, extraction_us/1000.0);
+    }
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
@@ -2926,7 +3947,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    // Releasing a pinned host output buffer bumps the process-wide CUDA
+    // capture epoch. Cover the decode widths on the first sampled allocation,
+    // so a new verify width does not evict the smaller graphs and captures.
+    // A merged wave has the outputs of all sequences, so use the total limit.
+    const uint32_t verify_rows = multi_shape && (!sampling.samplers.empty() || n_seq_max() > 1)
+            ? std::min(cparams.n_outputs_max, moe_cache_graph_limit()) : 0;
+    const int64_t n_outputs_max = std::max<int64_t>({n_outputs, n_seq_max(), verify_rows});
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
@@ -3211,10 +4238,18 @@ uint32_t llama_context::graph_max_nodes() const {
         res += lora->get_n_nodes();
     }
 
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1 && cparams.n_rs_seq >= 3) {
+        const char * tree = std::getenv("LLAMA_CHONK_TREE_MTP");
+        if (tree && std::strcmp(tree, "1") == 0) res += 32u*model.hparams.n_layer_all;
+    }
+
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
+        if (model.arch == LLM_ARCH_NEMOCHONK && chonk_pp::enabled()) {
+            res += 64u*model.hparams.n_layer_all; // up to eight indexer tiles per attention layer
+        }
     }
 
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
@@ -3311,6 +4346,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    clear_decode_slots(DECODE_CLEAR_RESERVE);
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -3327,6 +4363,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+    if (supports_state_row() && ubatch.data) {
+        ubatch.data->embd_state_row.assign(n_tokens, 0);
+    }
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -3407,12 +4446,17 @@ llm_graph_params llama_context::graph_params(
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    // Always invalidate borrowed compute-buffer banks before any realloc early return
+    if (lctx != nullptr && lctx->moe_cache != nullptr) {
+        lctx->moe_cache->borrow_invalidate();
+    }
+
     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
     if (backend_ids_changed) {
         return;
     }
-
-    auto * lctx = static_cast<llama_context *>(user_data);
 
     if (graph_size_changed) {
         lctx->n_reallocs_diff++;
@@ -3496,21 +4540,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    static const bool trace_prefill = []() {
+        const char * env = getenv("LLAMA_MOE_PREFILL_TRACE");
+        return env && strcmp(env, "1") == 0;
+    }();
+    const int64_t t_copy_us = trace_prefill ? ggml_time_us() : 0;
+    size_t tr_h2d = 0, tr_d2d = 0, tr_used = 0;
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
-            }
-        }
-
+        GGML_ASSERT(chonk_pp::collect(st.used, n_expert, st.ids_data.data(), ids->ne[0], ids->ne[1],
+                    ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t)));
         st.ids = ids;
+    }
+
+    const bool bulk = 4*std::count(st.used.begin(), st.used.end(), true) > 3*n_expert;
+    if (lctx->moe_cache) {
+        lctx->moe_cache->will_need_experts(src, st.used, bulk);
     }
 
     // group consecutive experts and copy them together
@@ -3523,6 +4572,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         while (last + 1 < n_expert && st.used[last + 1]) {
             last++;
         }
+        tr_used += (size_t) (last + 1 - first);
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
@@ -3532,9 +4582,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+            tr_d2d += (size_t) n * expert_size;
+            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size, bulk)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
+            tr_h2d += (size_t) (e - next) * expert_size;
             e   += n;
             next = e;
         }
@@ -3543,15 +4595,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size, bulk))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
+        tr_h2d += size;
 
         first = last + 1;
     }
 
+    lctx->ordinary_h2d += tr_h2d;
+    lctx->ordinary_d2d += tr_d2d;
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+    }
+    if (trace_prefill) {
+        fprintf(stderr, "PREFILL_TRACE mode=control tensor=%s used=%zu/%lld h2d_mib=%.2f d2d_mib=%.2f ms=%.3f\n",
+                src->name, tr_used, (long long) n_expert, tr_h2d/1048576.0, tr_d2d/1048576.0, (ggml_time_us() - t_copy_us)/1000.0);
     }
 
     return true;
@@ -4709,6 +5768,7 @@ void llama_context::opt_epoch_iter(
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
+            clear_decode_slots(DECODE_CLEAR_TRAINING);
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
             res->reset();
@@ -4866,6 +5926,12 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if (model->mtp_hot && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED &&
+            params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16) {
+        params.type_k = params.type_v = GGML_TYPE_Q8_0;
+    }
+
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && model->arch == LLM_ARCH_GROK) {
         LLAMA_LOG_WARN("%s: flash_attn is not compatible with Grok - forcing off\n", __func__);
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -5020,6 +6086,14 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+uint32_t llama_chonk_superbatch_width(const llama_context * ctx) {
+    return ctx->superbatch_width();
+}
+
+uint32_t llama_moe_cache_graph_limit(const llama_context * ctx) {
+    return ctx ? ctx->moe_cache_graph_limit() : 32u;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
@@ -5569,6 +6643,40 @@ void llama_opt_epoch(
         callback_eval);
 }
 
+bool llama_chonk_has_proxy(const llama_context * ctx) {
+    return ctx->get_cparams().ctx_type == LLAMA_CONTEXT_TYPE_MTP && ctx->get_model().mtp_proxy != nullptr;
+}
+
+int32_t llama_chonk_draft_step(llama_context * ctx, llama_batch_ext * batch, llama_chonk_proposal & proposal) {
+    proposal.result[0] = -1;
+    if (!llama_chonk_has_proxy(ctx) || batch->tokens.size() != 1 || !batch->tokens[0].output) {
+        return ctx->decode(*batch);
+    }
+    return ctx->decode(*batch, false, &proposal);
+}
+
+int32_t llama_chonk_verify_w4(llama_context * ctx, llama_batch_ext * batch) {
+    if (!ctx) return -1;
+    const auto & m = ctx->get_model();
+    const auto & c = ctx->get_cparams();
+    const char * env = std::getenv("LLAMA_CHONK_TREE_MTP");
+    if (!env || std::strcmp(env, "1") || m.arch != LLM_ARCH_NEMOCHONK ||
+            c.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !m.hparams.ssm_gdp_compact_state ||
+            m.hparams.ssm_d_conv != 4 || c.n_rs_seq < 3 || c.rs_replay || c.n_seq_max != 1 ||
+            c.n_ubatch < 4 || c.n_batch < 4 || c.n_outputs_max_per_seq < 4 || !c.causal_attn ||
+            llama_moe_cache_graph_limit(ctx) < 4 || c.fused_kv_rows || c.training || c.pipeline_parallel || c.cb_eval || c.moe_random_routing) return -1;
+    if (!batch) return 0;
+    if (batch->mem != llama_get_memory(ctx) || batch->tokens.size() != 4 || batch->tokens[0].pos[0] < 0 ||
+            int64_t(batch->tokens[0].pos[0]) + 4 > c.n_ctx_seq) return -1;
+    for (int i = 0; i < 4; ++i) {
+        const auto & t = batch->tokens[i];
+        if (t.seq_ids.size() != 1 || !t.seq_ids.count(0) || !t.output || t.id < 0 ||
+                t.id >= batch->n_vocab || t.has_embd || t.has_state || t.embd_row >= 0 || t.state_row >= 0 ||
+                t.pos[0] != int64_t(batch->tokens[0].pos[0])+i || t.attn_scope != 0) return -1;
+    }
+    return ctx->decode(*batch, true);
+}
+
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
@@ -5599,4 +6707,219 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_context::chonk_runtime_status(llama_chonk_runtime_status & out) const {
+    out = {};
+    out.has_gpu = std::any_of(model.devices.begin(), model.devices.end(), [](const auto & d) {
+        return ggml_backend_dev_host_buffer_type(d.dev) != nullptr;
+    });
+    out.flash_attn = cparams.flash_attn;
+
+    const llama_moe_cache_host_experts host = moe_cache ? moe_cache->host_experts() : llama_moe_cache::host_experts(model);
+    out.host_pinned_bytes    = host.pinned_bytes;
+    out.host_pageable_bytes  = host.pageable_bytes;
+    out.n_host_pinned_bufs   = host.n_pinned_bufs;
+    out.n_host_pageable_bufs = host.n_pageable_bufs;
+
+    if (moe_cache) {
+        moe_cache->runtime_status(out);
+    }
+#ifdef GGML_USE_CUDA
+    if (std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t b) { return ggml_backend_is_cuda(b); })) {
+        ggml_cuda_chonk_config cfg = {};
+        ggml_cuda_chonk_get_config(&cfg);
+        out.fill_opt    = cfg.fill_opt;
+        out.fill_prio   = cfg.fill_prio;
+        out.fill_ctas   = cfg.fill_ctas;
+        out.graphs      = cfg.graphs;
+        out.graph_cache = cfg.graph_cache;
+    }
+#endif
+}
+
+llama_chonk_runtime_status llama_chonk_get_runtime_status(const llama_context * ctx) {
+    llama_chonk_runtime_status res;
+    if (ctx != nullptr) {
+        ctx->chonk_runtime_status(res);
+    }
+    return res;
+}
+
+bool llama_context::chonk_profile_snapshot_moe(llama_chonk_moe_snapshot & out) const {
+    return moe_cache ? moe_cache->profile_snapshot(out) : false;
+}
+
+bool llama_context::chonk_profile_snapshot_cuda(llama_chonk_cuda_snapshot & out) const {
+    out = {};
+#ifdef GGML_USE_CUDA
+    if (!llama_chonk_profile_enabled()) {
+        return false;
+    }
+    bool any = false;
+    for (ggml_backend_t b : backend_ptrs) {
+        if (!ggml_backend_is_cuda(b)) {
+            continue;
+        }
+        ggml_cuda_chonk_profile_stats st = {};
+        if (!ggml_cuda_chonk_profile_get(b, &st)) {
+            continue;
+        }
+        any = true;
+        out.enabled            = true;
+        out.graph_replays      += st.graph_replays;
+        out.graph_captures     += st.graph_captures;
+        out.graph_updates      += st.graph_updates;
+        out.graph_update_fails += st.graph_update_fails;
+        out.graph_eager        += st.graph_eager;
+        out.eager_disabled     += st.eager_disabled;
+        out.eager_incompatible += st.eager_incompatible;
+        out.eager_warmup       += st.eager_warmup;
+        out.warmup_resets      += st.warmup_resets;
+        out.evictions          += st.evictions;
+        out.invalidations      += st.invalidations;
+        out.mmid_sync_incompat += st.mmid_sync_incompat;
+        for (size_t i = 0; i < LLAMA_CHONK_WIDTH_BINS; ++i) {
+            out.mmid_mmvq[i]          += st.mmid_mmvq[i];
+            out.mmid_mmq_few[i]       += st.mmid_mmq_few[i];
+            out.mmid_mmq[i]           += st.mmid_mmq[i];
+            out.mmid_mmvf[i]          += st.mmid_mmvf[i];
+            out.mmid_mmf[i]           += st.mmid_mmf[i];
+            out.mmid_sync_fallback[i] += st.mmid_sync_fallback[i];
+            out.mmid_fused_mmvq[i]    += st.mmid_fused_mmvq[i];
+            out.mmid_fused_mmq[i]     += st.mmid_fused_mmq[i];
+            out.mmid_mxfp4_mmvq[i]    += st.mmid_mxfp4_mmvq[i];
+            out.mmid_mxfp4_mmq_few[i] += st.mmid_mxfp4_mmq_few[i];
+            out.mmid_mxfp4_mmq[i]     += st.mmid_mxfp4_mmq[i];
+            out.mm_mmvq[i]            += st.mm_mmvq[i];
+            out.mm_mmq_few[i]         += st.mm_mmq_few[i];
+            out.mm_mmq[i]             += st.mm_mmq[i];
+            out.mm_cublas[i]          += st.mm_cublas[i];
+        }
+        out.ring_overflows += st.ring_overflows;
+        out.ring_head      += st.ring_head;
+        out.ring_drained   += st.ring_drained;
+    }
+    return any;
+#else
+    return false;
+#endif
+}
+
+size_t llama_context::chonk_profile_drain_fills(llama_chonk_fill_event * out, size_t max_events, uint64_t * overflows_out) const {
+    if (overflows_out) {
+        *overflows_out = 0;
+    }
+#ifdef GGML_USE_CUDA
+    if (!llama_chonk_profile_enabled()) {
+        return 0;
+    }
+    static_assert(sizeof(llama_chonk_fill_event) == sizeof(ggml_cuda_chonk_fill_event), "fill event layout mismatch");
+    size_t total = 0;
+    uint64_t ovf_total = 0;
+    for (ggml_backend_t b : backend_ptrs) {
+        if (!ggml_backend_is_cuda(b)) {
+            continue;
+        }
+        uint64_t ovf = 0;
+        if (out == nullptr || max_events == 0) {
+            total += ggml_cuda_chonk_profile_drain_fills(b, nullptr, 0, &ovf);
+        } else if (total < max_events) {
+            total += ggml_cuda_chonk_profile_drain_fills(
+                b,
+                reinterpret_cast<ggml_cuda_chonk_fill_event *>(out + total),
+                max_events - total,
+                &ovf);
+        }
+        ovf_total += ovf;
+    }
+    if (overflows_out) {
+        *overflows_out = ovf_total;
+    }
+    return total;
+#else
+    GGML_UNUSED_VARS(out, max_events);
+    return 0;
+#endif
+}
+
+bool llama_chonk_profile_enabled() {
+    static const bool on = []() {
+        const char * env = getenv("LLAMA_CHONK_PROFILE");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
+void llama_context::chonk_spmoe_epoch_open(llama_seq_id seq_id) {
+    if (moe_cache && llama_chonk_spmoe_enabled()) {
+        moe_cache->spmoe_epoch_open(seq_id);
+    }
+}
+
+void llama_context::chonk_spmoe_draft_hint(llama_seq_id seq_id, int32_t depth, llama_token prev_tok, llama_token proposed_tok) {
+    if (moe_cache && llama_chonk_spmoe_enabled()) {
+        moe_cache->spmoe_draft_hint(seq_id, depth, prev_tok, proposed_tok);
+    }
+}
+
+void llama_context::chonk_spmoe_epoch_seal(llama_seq_id seq_id) {
+    if (moe_cache && llama_chonk_spmoe_enabled()) {
+        moe_cache->spmoe_epoch_seal(seq_id);
+    }
+}
+
+void llama_context::chonk_spmoe_epoch_close(llama_seq_id seq_id, int32_t kept_depth, bool mismatch) {
+    if (moe_cache && llama_chonk_spmoe_enabled()) {
+        moe_cache->spmoe_epoch_close(seq_id, kept_depth, mismatch);
+    }
+}
+
+bool llama_chonk_spmoe_enabled(void) {
+    static const bool on = []() {
+        const char * env = getenv("LLAMA_CHONK_SPMOE_PREFETCH");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
+void llama_chonk_spmoe_epoch_open(struct llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx && llama_chonk_spmoe_enabled()) {
+        ctx->chonk_spmoe_epoch_open(seq_id);
+    }
+}
+
+void llama_chonk_spmoe_draft_hint(struct llama_context * ctx, llama_seq_id seq_id,
+        int32_t depth, llama_token prev_tok, llama_token proposed_tok) {
+    if (ctx && llama_chonk_spmoe_enabled()) {
+        ctx->chonk_spmoe_draft_hint(seq_id, depth, prev_tok, proposed_tok);
+    }
+}
+
+void llama_chonk_spmoe_epoch_seal(struct llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx && llama_chonk_spmoe_enabled()) {
+        ctx->chonk_spmoe_epoch_seal(seq_id);
+    }
+}
+
+void llama_chonk_spmoe_epoch_close(struct llama_context * ctx, llama_seq_id seq_id,
+        int32_t kept_depth, bool mismatch) {
+    if (ctx && llama_chonk_spmoe_enabled()) {
+        ctx->chonk_spmoe_epoch_close(seq_id, kept_depth, mismatch);
+    }
+}
+
+bool llama_chonk_profile_snapshot_moe(const struct llama_context * ctx, llama_chonk_moe_snapshot * out) {
+    return (ctx && out && llama_chonk_profile_enabled()) ? ctx->chonk_profile_snapshot_moe(*out) : false;
+}
+
+bool llama_chonk_profile_snapshot_cuda(const struct llama_context * ctx, llama_chonk_cuda_snapshot * out) {
+    return (ctx && out && llama_chonk_profile_enabled()) ? ctx->chonk_profile_snapshot_cuda(*out) : false;
+}
+
+size_t llama_chonk_profile_drain_fills(const struct llama_context * ctx, llama_chonk_fill_event * out, size_t max_events, uint64_t * overflows_out) {
+    if (overflows_out) {
+        *overflows_out = 0;
+    }
+    return (ctx && llama_chonk_profile_enabled()) ? ctx->chonk_profile_drain_fills(out, max_events, overflows_out) : 0;
 }

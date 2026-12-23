@@ -7,8 +7,10 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <filesystem>
 #include <stdexcept>
 #include <cinttypes>
 #include <set>
@@ -64,21 +66,49 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const common_fit_target * target = nullptr) {
     common_fit_log_scope log_scope(log_level);
+
+    // declared first: the draft reads the state of the target, so the target is freed last
+    llama_model_ptr   model_tgt;
+    llama_context_ptr ctx_tgt;
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
+    llama_model_ptr model_owner(common_model_load(paths_model, mparams_copy));
+    llama_model * model = model_owner.get();
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
+    llama_context_ptr ctx_owner;
+    {
+        // with a target the first failure is expected, the second attempt reports the errors that matter
+        common_fit_log_scope quiet(target != nullptr ? GGML_LOG_LEVEL_CONT : log_level);
+        ctx_owner.reset(llama_init_from_model(model, *cparams));
+    }
+    if (!ctx_owner && target != nullptr) {
+        llama_model_params mparams_tgt = target->mparams;
+        mparams_tgt.no_alloc  = true;
+        mparams_tgt.load_mode = LLAMA_LOAD_MODE_NONE;
+
+        model_tgt.reset(common_model_load(target->paths_model, mparams_tgt));
+        if (!model_tgt) {
+            throw std::runtime_error("failed to load the target model of the draft");
+        }
+        ctx_tgt.reset(llama_init_from_model(model_tgt.get(), target->cparams));
+        if (!ctx_tgt) {
+            throw std::runtime_error("failed to create the target context of the draft");
+        }
+        llama_context_params cparams_copy = *cparams;
+        cparams_copy.ctx_other = ctx_tgt.get();
+        ctx_owner.reset(llama_init_from_model(model, cparams_copy));
+    }
+    llama_context * ctx = ctx_owner.get();
     if (ctx == nullptr) {
-        llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
     }
 
@@ -168,9 +198,47 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     common_memory_breakdown_print(ctx);
 
-    llama_free(ctx);
-    llama_model_free(model);
+    return ret;
+}
 
+size_t common_fit_draft_file_bytes(const std::vector<std::string> & paths_model) {
+    size_t total = 0;
+    for (const auto & path : paths_model) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+        if (!ec) {
+            total += (size_t) size;
+        }
+    }
+    return total;
+}
+
+bool common_fit_draft_uses_device(const llama_model_params & mparams, ggml_backend_dev_t dev) {
+    if (mparams.n_gpu_layers == 0) {
+        return false;
+    }
+    if (mparams.devices == nullptr) {
+        return true;
+    }
+    for (const ggml_backend_dev_t * d = mparams.devices; *d != nullptr; ++d) {
+        if (*d == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<size_t> common_fit_draft_reserve(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params & mparams,
+        const std::vector<ggml_backend_dev_t> & devs) {
+    const size_t size = common_fit_draft_file_bytes(paths_model);
+    std::vector<size_t> ret(devs.size(), 0);
+    for (size_t i = 0; i < devs.size(); i++) {
+        if (common_fit_draft_uses_device(mparams, devs[i])) {
+            ret[i] = size;
+        }
+    }
     return ret;
 }
 
@@ -254,9 +322,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const common_fit_target * target) {
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, target);
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
@@ -297,6 +366,7 @@ static void common_params_fit_impl(
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    bool     warned_extra = false; // the extra model is measured several times, warn once
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
@@ -317,28 +387,51 @@ static void common_params_fit_impl(
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
+            dmds_extra = dmds_t(devs.size() + 1);
+
             dmds_t measured;
             try {
+                const common_fit_target target = { paths_model, *mparams, *cparams };
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
-            } catch (const std::runtime_error & e) {
-                // the extra model is optional, fit the main model alone rather than giving up
-                LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
-                dmds_extra = dmds_t(devs.size() + 1);
-                n_ctx_extra = cparams->n_ctx;
-                return;
+                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level, &target);
+            } catch (const std::exception & e) {
+                // the extra model is optional: fit the main model with a reservation for it rather than giving up
+                // the weights of an MTP context are already counted in the main model
+                std::vector<size_t> reserve(devs.size(), 0);
+                if (!extra->shares_model) {
+                    reserve = common_fit_draft_reserve(extra->paths_model, *extra->mparams, devs);
+                }
+                size_t reserve_max = 0;
+                for (size_t id = 0; id < devs.size(); id++) {
+                    dmds_extra[id].mb.model = reserve[id];
+                    reserve_max = std::max(reserve_max, reserve[id]);
+                }
+                if (!warned_extra) {
+                    LOG_WRN("%s: failed to measure the memory of the draft (%s), reserving %zu MiB on each device that it may use: "
+                            "this covers its weights only, its context and compute buffers must fit in the margin (see -fitt)\n",
+                            __func__, e.what(), (size_t) (reserve_max/MiB));
+                    warned_extra = true;
+                }
             }
 
-            dmds_extra = dmds_t(devs.size() + 1);
-            dmds_extra.back().mb = measured.back().mb;
-            for (size_t je = 0; je < devs_extra.size(); je++) {
+            if (!measured.empty()) {
+                dmds_extra.back().mb = measured.back().mb;
+            }
+            for (size_t je = 0; je < devs_extra.size() && je < measured.size(); je++) {
+                bool found = false;
                 for (size_t id = 0; id < devs.size(); id++) {
                     if (devs_extra[je] == devs[id]) {
                         dmds_extra[id].mb.model   += measured[je].mb.model;
                         dmds_extra[id].mb.context += measured[je].mb.context;
                         dmds_extra[id].mb.compute += measured[je].mb.compute;
+                        found = true;
                         break;
                     }
+                }
+                if (!found && !warned_extra) {
+                    LOG_WRN("%s: the draft uses %s, which the main model does not use: its memory there is not part of the fit\n",
+                            __func__, ggml_backend_dev_name(devs_extra[je]));
+                    warned_extra = true;
                 }
             }
             if (extra->shares_model) {
@@ -347,7 +440,7 @@ static void common_params_fit_impl(
                 }
             }
             for (llama_device_memory_data & dmd : dmds_extra) {
-                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+                dmd.compute_shareable = extra->shares_compute && !measured.empty() && devs_extra == devs && measured.back().compute_shareable;
             }
 
             n_ctx_extra = cparams->n_ctx;

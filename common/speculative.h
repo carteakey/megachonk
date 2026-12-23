@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// true if the verify width cap (LLAMA_SPEC_WIDE_VERIFY, LLAMA_SPEC_NGRAM_EXACT) leaves no n-gram draft for the target context
+bool common_speculative_ngram_blocked(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -79,9 +82,14 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+    double tree_margin = -1;
+    llama_token sibling = LLAMA_TOKEN_NULL;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+bool common_suffix_release(common_speculative * spec, llama_seq_id id);
+void common_suffix_shift(common_speculative * spec, llama_seq_id id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
@@ -101,6 +109,29 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
+
+// opt-in LLAMA_CHONK_PROFILE=1 per-round speculative telemetry (no model state mutation)
+struct common_speculative_round_profile {
+    std::string source;             // "ngram-mod", "draft-mtp", "plain", ...
+    int32_t     n_draft_raw = 0;    // proposal count before n_max/bucket truncation
+    int32_t     n_draft_trunc = 0;  // proposal count after truncation
+    int32_t     n_accepted = 0;     // accepted draft tokens in last accept()
+    int32_t     n_draft_forwards = 0;
+    int32_t     n_catchup_rows = 0;
+    int32_t     n_catchup_forwards = 0;
+    int32_t     n_state_h2d_rows = 0;
+    int32_t     n_state_d2h_rows = 0;
+    int32_t     n_state_get_calls = 0;
+    int32_t     n_state_set_calls = 0;
+    int64_t     t_draft_us = 0;
+    int64_t     t_process_us = 0;
+    int64_t     t_accept_us = 0;
+    bool        dev_rows = false;
+    bool        ngram_reset = false;
+};
+
+void common_speculative_profile_reset(common_speculative * spec, llama_seq_id seq_id);
+bool common_speculative_profile_get_round(const common_speculative * spec, llama_seq_id seq_id, common_speculative_round_profile * out);
 
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }

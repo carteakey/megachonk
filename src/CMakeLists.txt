@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    chonk-a03-avx512.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
@@ -51,6 +52,10 @@ add_library(llama
             ${LLAMA_MODELS_SOURCES}
             )
 
+if (LLAMA_BUILD_TESTS AND NOT BUILD_SHARED_LIBS AND NOT LLAMA_USE_SYSTEM_GGML)
+    set_property(SOURCE llama-moe-cache.cpp APPEND PROPERTY COMPILE_DEFINITIONS LLAMA_TEST_MOE_INPUTS)
+endif()
+
 set_target_properties(llama PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
     SOVERSION ${LLAMA_VERSION_MAJOR}
@@ -62,6 +67,23 @@ set_target_properties(llama PROPERTIES
 # exclude non-model sources from unity build
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+# Compile A03 multi-token FP32 MXFP4 cold-miss kernel with strict IEEE rounding (respecting GGML_AVX512 for portable AVX2 builds).
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i686|x86")
+    if (GGML_AVX512)
+        if (MSVC)
+            set_source_files_properties(chonk-a03-avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
+        else()
+            set_source_files_properties(chonk-a03-avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma;-mf16c;-fno-fast-math")
+        endif()
+    else()
+        if (MSVC)
+            set_source_files_properties(chonk-a03-avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
+        else()
+            set_source_files_properties(chonk-a03-avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mno-avx512f;-mno-gfni;-fno-fast-math")
+        endif()
+    endif()
+endif()
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 

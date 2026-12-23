@@ -1,4 +1,5 @@
 #include "models.h"
+#include "moe-shared.h"
 
 void llama_model_glm4_moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -225,6 +226,7 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(ffn_inp, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_post_attn_norm", il);
 
+    llm_shared_ffn shared{*this, layer, cur, LLM_FFN_SILU, il, "mtp_ffn_shexp_out"};
     ggml_tensor * routed_out = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             layer.ffn_up_exps,
@@ -235,16 +237,11 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             LLM_FFN_SILU, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il);
+            il,
+            nullptr, nullptr, nullptr, nullptr, 1e-5f, shared.after_lookup());
     cb(routed_out, "mtp_ffn_moe_out", il);
 
-    ggml_tensor * shared_out = build_ffn(cur,
-            layer.ffn_up_shexp,   nullptr,
-            layer.ffn_gate_shexp, nullptr,
-            layer.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_SILU, LLM_FFN_PAR, il);
-    cb(shared_out, "mtp_ffn_shexp_out", il);
+    ggml_tensor * shared_out = shared.get();
 
     cur = ggml_add(ctx0, routed_out, shared_out);
     cb(cur, "mtp_ffn_out", il);
@@ -358,6 +355,7 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
             cb(cur, "ffn_out", il);
         } else {
             // Process routed experts using existing MoE infrastructure
+            llm_shared_ffn shared{*this, model.layers[il], cur, LLM_FFN_SILU, il, "ffn_shexp_out"};
             ggml_tensor * routed_out = build_moe_ffn(cur,
                     model.layers[il].ffn_gate_inp,
                     model.layers[il].ffn_up_exps,
@@ -368,17 +366,11 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
                     LLM_FFN_SILU, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    il,
+                    nullptr, nullptr, nullptr, nullptr, 1e-5f, shared.after_lookup());
             cb(routed_out, "ffn_moe_out", il);
 
-            // Process shared expert on original input
-            ggml_tensor * shared_out = build_ffn(cur,
-                    model.layers[il].ffn_up_shexp,   NULL,
-                    model.layers[il].ffn_gate_shexp, NULL,
-                    model.layers[il].ffn_down_shexp, NULL,
-                    NULL,
-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(shared_out, "ffn_shexp_out", il);
+            ggml_tensor * shared_out = shared.get();
 
             // Final output: routed_output + shared_output
             cur = ggml_add(ctx0, routed_out, shared_out);

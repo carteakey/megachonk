@@ -551,6 +551,37 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_A::I);
 
+#if __CUDA_ARCH__ == 1200 && (defined(GGML_CUDA_GENERIC_SM120) || defined(BLACKWELL_MMA_AVAILABLE))
+    // Stream a single 32-weight K slice through the registers, in the original sum order.
+    if constexpr (type == GGML_TYPE_IQ2_S && (fallback ? J == 128 : J >= 64)) {
+        static_assert(ntx == 1 && tile_C::ne == 4 && QI8_1 == 8);
+#pragma unroll 1
+        for (int k = 0; k < MMQ_TILE_NE_K; k += 8) {
+            tile_A_8 a;
+            load_ldmatrix(a, x_qs + i0*sram_stride + k00 + k, sram_stride);
+            const tile_A * parts = (const tile_A *) &a;
+#pragma unroll
+            for (int j = 0; j < J; j += tile_C::J) {
+                tile_B b[2];
+                tile_C c[2];
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    load_generic(b[p], y_qs + j*MMQ_TILE_Y_K + k + p*tile_B::J, MMQ_TILE_Y_K);
+                    mma(c[p], parts[p], b[p]);
+                }
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const int row = i0 + tile_C::get_i(2*(l/2));
+                    const int col = j + tile_C::get_j(l%2);
+                    const float * d = x_df + row*sram_stride + (k00+k)/4;
+                    sum[j/tile_C::J*tile_C::ne + l] += y_df[col*MMQ_TILE_Y_K + k/8]*
+                        (c[0].x[l]*d[0] + c[1].x[l]*d[1]);
+                }
+            }
+        }
+        return;
+    }
+#endif
     tile_A  A[ntx][8];
     float  dA[ntx][tile_C::ne/2][8];
 

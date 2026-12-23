@@ -18,6 +18,18 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
+    # M131 begin
+    option(CHONK_SM120A_MXFP4_TC "Build experimental routed MXFP4 x MXFP8 kernel" OFF)
+    if (CHONK_SM120A_MXFP4_TC)
+        # Check before the backend promotes plain 120 to 120a.
+        if (NOT "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES OR
+            CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120(-real|-virtual)?(;|$)" OR
+            CUDAToolkit_VERSION VERSION_LESS "12.8")
+            message(FATAL_ERROR "CHONK_SM120A_MXFP4_TC needs CUDA >=12.8 and explicit 120a-real without generic 120")
+        endif()
+    endif()
+    # M131 end
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
@@ -130,6 +142,26 @@ if (CUDAToolkit_FOUND)
                             )
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
+
+    if (CHONK_SM120A_MXFP4_TC)
+        target_compile_definitions(ggml-cuda PRIVATE CHONK_SM120A_MXFP4_TC=1)
+    endif()
+
+    # Registered with CTest in tests/CMakeLists.txt. Only the mxfp8 suite has device code of its own.
+    if (LLAMA_BUILD_TESTS AND NOT GGML_BACKEND_DL AND
+        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-chonk-cuda.cu")
+        add_executable(test-chonk-cuda ../../../tests/test-chonk-cuda.cu)
+        set_target_properties(test-chonk-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+        target_compile_definitions(test-chonk-cuda PRIVATE GGML_USE_CUDA)
+        target_include_directories(test-chonk-cuda PRIVATE . .. ../../include)
+        target_link_libraries(test-chonk-cuda PRIVATE ggml-base ggml-cuda CUDA::cudart)
+        if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8" AND "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES)
+            set_target_properties(test-chonk-cuda PROPERTIES CUDA_ARCHITECTURES 120a-real)
+            target_compile_definitions(test-chonk-cuda PRIVATE CHONK_TEST_MXFP8)
+            target_compile_options(test-chonk-cuda PRIVATE -use_fast_math)
+            target_link_libraries(test-chonk-cuda PRIVATE CUDA::cublas CUDA::cublasLt)
+        endif()
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)

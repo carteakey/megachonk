@@ -396,6 +396,26 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    printf("test-arg-parser: test --chonk-multi-slot against LLAMA_CHONK_MULTI_SLOT\n\n");
+    {
+        // common_set_env also works on windows, so this part must stay outside of the guard below
+        const std::string saved = common_get_env("LLAMA_CHONK_MULTI_SLOT");
+
+        common_set_env("LLAMA_CHONK_MULTI_SLOT", "0");
+        common_params p_env;
+        argv = {"binary_name", "-m", "model.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_env, LLAMA_EXAMPLE_SERVER));
+        assert(p_env.chonk_multi_slot == false);
+
+        // the argument wins over the variable
+        common_params p_arg;
+        argv = {"binary_name", "-m", "model.gguf", "--chonk-multi-slot"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_arg, LLAMA_EXAMPLE_SERVER));
+        assert(p_arg.chonk_multi_slot == true);
+
+        common_set_env("LLAMA_CHONK_MULTI_SLOT", saved);
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");

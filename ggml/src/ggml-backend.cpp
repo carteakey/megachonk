@@ -9,6 +9,8 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
+#include "ggml-cuda-sweep.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
@@ -1197,6 +1199,8 @@ struct ggml_backend_sched_split_input {
 
 struct ggml_backend_sched_split {
     int backend_id;
+    int prefill_begin;
+    int prefill_end;
     int i_start;
     int i_end;
     struct ggml_backend_sched_split_input * inputs;
@@ -1246,6 +1250,12 @@ struct ggml_backend_sched {
     int graph_inputs_capacity;
 
     struct ggml_context * ctx;
+
+    size_t host_weight_bytes;
+    ggml_sweep_copies * sweep_copies;
+    ggml_prefill_tag prefill_tag;
+    ggml_prefill_fence prefill_fence;
+    void * prefill_user;
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
@@ -1787,6 +1797,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 break;
             }
         }
+        split->prefill_begin = split->prefill_end = 0;
         split->i_start = 0;
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
@@ -1804,7 +1815,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             // check if we should start a new split based on the sources of the current node
             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
-            bool need_new_split = false;
+            // Keep the event boundaries outside backend execution (including graph replay).
+            const int tag = sched->prefill_tag ? sched->prefill_tag(node, sched->prefill_user) : 0;
+            const bool tag_beg = tag > 0;
+            const bool tag_end = tag < 0 || (tag > 0 && (tag & 3) == 3);
+            bool need_new_split = split_has_nodes && (tag_beg || split->prefill_end != 0);
             if (node_backend_id == cur_backend_id && split_has_nodes) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
@@ -1839,9 +1854,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
                 split = &sched->splits[i_split];
                 split->backend_id = node_backend_id;
+                split->prefill_begin = split->prefill_end = 0;
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
+            }
+            if (tag_beg) {
+                split->prefill_begin = tag;
+            }
+            if (tag_end) {
+                split->prefill_end = tag > 0 ? -tag : tag;
             }
             split_has_nodes = true;
 
@@ -2298,6 +2320,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    if (ggml_backend_sched_is_host_weight(input)) {
+        sched->host_weight_bytes += ggml_nbytes(input);
+        if (sched->sweep_copies) { sched->sweep_copies->host_weights += ggml_nbytes(input); }
+    }
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
@@ -2417,6 +2443,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (split->prefill_begin && (!sched->prefill_fence ||
+                !sched->prefill_fence(split_backend, split->prefill_begin, sched->prefill_user))) {
+            return GGML_STATUS_FAILED;
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2454,6 +2485,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 j0 = j1;
             }
+        }
+
+        if (split->prefill_end && (!sched->prefill_fence ||
+                !sched->prefill_fence(split_backend, split->prefill_end, sched->prefill_user))) {
+            return GGML_STATUS_FAILED;
         }
 
         // record the event of this split
@@ -2707,6 +2743,33 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     ggml_backend_sched_split_graph(sched, graph);
 
+    if (sched->sweep_copies) {
+        // No route reads or ordinary expert uploads in a static bank lease.
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const auto & part = sched->splits[i];
+            for (int j = 0; j < part.n_inputs; ++j) {
+                const auto * t = part.inputs[j].tensor;
+                if (t->type == GGML_TYPE_MXFP4 && t->ne[2] > 1 && ggml_backend_sched_is_host_weight(t)) {
+                    sched->sweep_copies->expert_weights += ggml_nbytes(t);
+                    return false;
+                }
+            }
+        }
+    }
+    if (sched->prefill_tag || sched->sweep_copies) {
+        // Measure with a disposable allocator. Measuring with the live one can
+        // free existing scratch, including the borrowed decode banks.
+        size_t sizes[GGML_SCHED_MAX_BACKENDS] = {};
+        ggml_gallocr_t probe = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+        ggml_gallocr_reserve_n_size(probe, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+        ggml_gallocr_free(probe);
+        for (int i = 0; i < sched->n_backends; ++i) {
+            if (!ggml_backend_buft_is_host(sched->bufts[i]) && sizes[i] > ggml_gallocr_get_buffer_size(sched->galloc, i)) {
+                return false;
+            }
+        }
+    }
+
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
@@ -2748,6 +2811,21 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+size_t ggml_backend_sched_weight_bytes(ggml_backend_sched_t sched) {
+    return sched->host_weight_bytes;
+}
+
+void ggml_backend_sched_sweep_copies(ggml_backend_sched_t sched, ggml_sweep_copies * counts) {
+    sched->sweep_copies = counts;
+}
+
+void ggml_backend_sched_set_prefill(ggml_backend_sched_t sched,
+        ggml_prefill_tag tag, ggml_prefill_fence fence, void * user) {
+    sched->prefill_tag = tag;
+    sched->prefill_fence = fence;
+    sched->prefill_user = user;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

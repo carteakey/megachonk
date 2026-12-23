@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "chonk-prefill.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -886,6 +887,20 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// One tile of a GDP layer in the overlapped sweep. Null slots build the whole layer.
+struct llm_sweep_gdp {
+    chonk_pp::gdp_slots slots;
+    int slot = 0;
+    chonk_pp::gdp_stage stage = chonk_pp::GDP_STAGE_NONE;
+};
+
+struct llm_sweep_routes {
+    ggml_tensor * latent = nullptr;
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * weights = nullptr;
+    bool join = false;
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -932,12 +947,24 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    bool mtp_proxy = false;
+
+    // A non-null external residual selects a single tile. Layer -1 embeds it.
+    ggml_tensor * sweep_streams = nullptr;
+    int sweep_layer = -1;
+    uint32_t sweep_offset = 0;
+    ggml_tensor * sweep_cells = nullptr;
+    ggml_tensor * sweep_state = nullptr;
+    llm_sweep_routes routes;
+    llm_sweep_gdp sweep_gdp;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
+            mtp_proxy == other.mtp_proxy &&
+            cparams.chonk_tree == other.cparams.chonk_tree &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
@@ -1069,6 +1096,9 @@ public:
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+    ggml_tensor * t_proxy_ids   = nullptr;
+    int sweep_hc = 0; // fused hyper-connection ops of a single-sweep graph
+    ggml_tensor * t_proxy_out   = nullptr;
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
@@ -1077,6 +1107,7 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
+    ggml_tensor * t_sampled_batch = nullptr;
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
@@ -1197,11 +1228,17 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+    llm_sweep_routes sweep_routes;
+    ggml_backend_dev_t sweep_fuse_dev = nullptr; // set when the single sweep fuses hyper-connections
+    mutable bool moe_tokens_counted = false; // one accounting input per graph, even across groups
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // op, or null when the sweep device cannot run it and the caller has to build the original nodes
+    ggml_tensor * sweep_fused(ggml_tensor * op) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
@@ -1316,7 +1353,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             const std::function<void()> & after_lookup = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1341,7 +1379,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             const std::function<void()> & after_lookup = {}) const;
 
     //
     // inputs
@@ -1421,7 +1460,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

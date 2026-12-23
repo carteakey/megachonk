@@ -1387,7 +1387,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
         }
 
+        static const bool pin_cpu_overrides = [] {
+            const char * env = getenv("LLAMA_MOE_PIN_EXPERTS");
+            return env != nullptr && strcmp(env, "1") == 0;
+        }();
+
         ggml_backend_buffer_type_t buft = nullptr;
+        bool cpu_override = false;
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1398,7 +1404,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
+                        cpu_override = true;
+                        if (use_mmap && !pin_cpu_overrides) {
                             static std::once_flag once;
                             std::call_once(once, [] {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
@@ -1425,8 +1432,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // avoid using a host buffer when using mmap
+        // LLAMA_MOE_PIN_EXPERTS=1 keeps the tensors overridden to the CPU in the host buffer: the MoE cache looks them up within the graph, the other weights stay mapped
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) && !(pin_cpu_overrides && cpu_override)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1919,6 +1927,8 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
+                // a copy from the mapping reads the file one page fault at a time without this hint
+                llama_prefetch({ { data, n_size } });
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {

@@ -1,4 +1,5 @@
 #include "common-arch.cuh"
+#include "chonk-prefill.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -8,6 +9,21 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "../chonk-pp.h"
+#include "ggml-cuda-sweep.h"
+
+#include <atomic>
+
+// Count submitted sparse kernels on this sweep's host thread, excluding other servers.
+static thread_local std::atomic<size_t> sparse_fa_launches{0};
+
+size_t ggml_cuda_sparse_fa_launch_count(void) {
+    return sparse_fa_launches.load(std::memory_order_relaxed);
+}
+
+void chonk_record_sparse_fa() {
+    sparse_fa_launches.fetch_add(1, std::memory_order_relaxed);
+}
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -260,12 +276,40 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
+
+#if !defined(GGML_USE_HIP)
+// Reproduce scatter + finite scan, including duplicates, causal holes and padding.
+static __global__ void chonk_topk_to_sparse_gather(const half * mask, const int * picks,
+        int * indices, int * counts, int cols, int64_t stride) {
+    ggml_cuda_pdl_sync();
+    __shared__ unsigned bits[36864/32];
+    __shared__ int totals[8];
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    const int words = (cols + 31)/32;
+    for (int i = tid; i < words; i += 256) { bits[i] = 0; }
+    __syncthreads();
+    for (int i = tid; i < 2048; i += 256) {
+        const int col = picks[row*2048 + i];
+        if (col >= 0 && col < cols && isfinite(__half2float(mask[row*stride + col]))) {
+            atomicOr(bits + col/32, 1u << (col % 32));
+        }
+    }
+    __syncthreads();
+    int * out = indices + row*2048;
+    const int count = chonk_dsa::compact(bits, words, out, 2048, totals);
+    for (int i = count + tid; i < 2048; i += 256) { out[i] = -1; }
+    if (tid == 0) { counts[row] = count; }
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+}
+#endif
 #endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+        const ggml_tensor * mask, const ggml_tensor * picks, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, picks, indices, counts, n_queries, ncols1, n_kv_max, stream);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
@@ -273,9 +317,20 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+#if !defined(GGML_USE_HIP)
+    if (picks) {
+        GGML_ASSERT(ncols1 == 1 && n_kv_max == 2048 && mask->ne[0] <= 36864 && mask->ne[3] == 1);
+        ggml_cuda_kernel_launch(chonk_topk_to_sparse_gather, launch_params, (const half *) mask->data,
+                (const int *) picks->data, indices, counts, int(mask->ne[0]), s31);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 4 || ncols1 == 8);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+                        ncols1 == 4       ? (n_queries % 4 ? flash_attn_mask_to_sparse_indices<4, true> :
+                                                              flash_attn_mask_to_sparse_indices<4, false>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
@@ -349,6 +404,19 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+static int chonk_sparse_tile(int cc, const ggml_tensor * dst, int ncols2) {
+    // A direct list belongs to exactly one query, as does the 16-head CTA.
+    if (dst->src[8] || (ncols2 == 16 && dst->src[0]->ne[0] == 256 && cp_async_available(cc))) { return 1; }
+    static const bool enabled = chonk_pp::opt_in("CHONK_PP_SPARSE_FA_ALL_TILES");
+    static const int width = chonk_pp::sparse_width(std::getenv("CHONK_PP_SPARSE_FA_NCOLS1"));
+    const auto * q = dst->src[0];
+    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || ncols2 != 8 || q->ne[0] != 256 ||
+            dst->src[2]->ne[0] != 256 || q->ne[1] <= 1 || q->ne[2] != 16 || dst->src[1]->ne[2] != 1) {
+        return 0;
+    }
+    return chonk_pp::sparse_tile(dst->src[1]->ne[1], ggml_get_op_params_i32(dst, 4), width);
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -372,7 +440,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
-    const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+    const int tile = chonk_sparse_tile(cc, dst, ncols2);
+    if ((tile && tile != ncols1) || (!tile && ncols1 == 4)) { return false; }
+    const int64_t n_gather = (!tile && ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -387,6 +457,19 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
 #if !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8) {
+        const int tile = chonk_sparse_tile(cc, dst, ncols2);
+        if (tile && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, tile, ncols2)) {
+            if (tile == 1) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
+            } else if (tile == 4) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 4, ncols2, type_K, type_V>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8, ncols2, type_K, type_V>(ctx, dst);
+            }
+            return;
+        }
+    }
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
@@ -458,6 +541,13 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
+    static const bool gqa16 = chonk_pp::opt_in("CHONK_PP_SPARSE_FA_GQA16");
+    if (gqa16 && gqa_ratio == 16 && Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] > 1 &&
+            cp_async_available(cc) && ggml_get_op_params_i32(dst, 4) == 2048 &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
+        return 16;
+    }
+
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
@@ -482,6 +572,19 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 256 && DV == 256) {
+        if (ncols2 == 16) {
+            // The 8-warp combine buffer is larger than the two 32 KiB tiles plus mask.
+            if (ggml_cuda_info().devices[ctx.device].smpbo >= 8*16*132*sizeof(half2)) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 16, type_K, type_V>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<256, 256, 8, type_K, type_V>(ctx, dst);
+            }
+            return;
+        }
+    }
+#endif
     switch (ncols2) {
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
@@ -898,6 +1001,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // CUDA-only single sweep: src[3] stays the original F16 causal mask.
+    if (const auto * picks = dst->src[8]) {
+        static const bool direct = chonk_pp::opt_in("CHONK_PP_DIRECT_TOPK_FA");
+        if (!direct || !cp_async_available(cc) || !gqa_opt_applies || ggml_flash_attn_ext_has_bias(dst) ||
+                K->ne[0] != 256 || Q->ne[0] != 256 || Q->ne[2] != 16 || K->ne[2] != 1 ||
+                Q->ne[3] != 1 || mask->ne[3] != 1 || mask->type != GGML_TYPE_F16 || n_kv > 36864 ||
+                Q->ne[1] > 2048 || picks->type != GGML_TYPE_I32 || !ggml_is_contiguous(picks) ||
+                picks->ne[0] != 2048 || picks->ne[1] != Q->ne[1] || !ggml_is_matrix(picks) ||
+                ggml_get_op_params_i32(dst, 4) != 2048 ||
+                !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     if (bias_indexed) {
         float logit_softcap;
@@ -1105,6 +1223,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    chonk_timing::scope timer(chonk_timing::fa, ctx.stream());
     ggml_cuda_set_device(ctx.device);
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:

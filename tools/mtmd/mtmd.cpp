@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -606,6 +607,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* on_demand         */ false,
     };
     return params;
 }
@@ -824,6 +826,21 @@ struct mtmd_context {
     // held by every public function that runs a graph, the internals never lock
     std::mutex compute_mutex;
 
+    // mtmd_context_params::on_demand: a new scheduler holds no compute buffers until the next graph is allocated
+    bool on_demand = false;
+    void release_on_demand() {
+        if (on_demand) {
+            try {
+                backends->reset_sched();
+                if (audio_preproc) {
+                    audio_preproc->mel_config.sched = backends->sched.get();
+                }
+            } catch (const std::exception & e) {
+                LOG_ERR("%s: failed to reset on-demand scheduler: %s\n", __func__, e.what());
+            }
+        }
+    }
+
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     std::vector<float> out_embd; // image embedding vector
@@ -945,6 +962,16 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        // on demand: the weights stay in pinned host memory, the scheduler's op offload copies them to the GPU while encoding
+        ggml_backend_buffer_type_t host_buft = ctx_params.on_demand && device && !no_alloc ? ggml_backend_dev_host_buffer_type(device) : nullptr;
+        if (host_buft) {
+            buft = host_buft;
+            on_demand = true;
+            LOG_INF("%s: on demand: projector weights in %s\n", __func__, ggml_backend_buft_name(buft));
+        } else if (ctx_params.on_demand && !no_alloc) {
+            LOG_WRN("%s: on demand has no effect: %s, the projector weights stay loaded in %s\n", __func__,
+                device ? "the device has no host buffer type" : "the projector does not use a GPU", ggml_backend_buft_name(buft));
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -1041,6 +1068,7 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio(ctx_params.warmup);
         }
+        release_on_demand(); // the warmup's compute buffers
     }
 
     void init_vision() {
@@ -2899,9 +2927,16 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+// releases the compute buffers when an encode returns or throws, see mtmd_context_params::on_demand
+struct mtmd_on_demand_guard {
+    mtmd_context * ctx;
+    ~mtmd_on_demand_guard() { ctx->release_on_demand(); }
+};
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    mtmd_on_demand_guard on_demand_guard{ctx};
     try {
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
     } catch (const std::exception & e) {
@@ -2912,6 +2947,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    mtmd_on_demand_guard on_demand_guard{ctx};
     try {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
     } catch (const std::exception & e) {
@@ -4924,6 +4960,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
+    mtmd_on_demand_guard on_demand_guard{batch->ctx};
     try {
         return mtmd_batch_encode_impl(batch);
     } catch (const std::exception & e) {
@@ -5737,6 +5774,25 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     return res;
 }
 
+// Device memory that encoding on demand needs on top of the measured compute buffers. The scheduler copies the weights of a
+// node to its compute buffer and starts a new split at the next node that reads weights, which reuses the memory. The measured
+// graph has its weights on the device and misses these copies. A node reads few weights: reserve the 8 largest ones of the
+// model for them and for the fragmentation of the buffer, at least 64 MiB, and never more than all of its weights.
+static size_t mtmd_on_demand_headroom(const mtmd_model & model) {
+    std::vector<size_t> sizes;
+    size_t total = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+        sizes.push_back(ggml_nbytes(t));
+        total += sizes.back();
+    }
+    std::sort(sizes.begin(), sizes.end(), std::greater<size_t>());
+    size_t res = 0;
+    for (size_t i = 0; i < std::min<size_t>(sizes.size(), 8); ++i) {
+        res += sizes[i];
+    }
+    return std::min(std::max<size_t>(res, 64*1024*1024), total);
+}
+
 mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
                                         struct mtmd_context_params ctx_params) {
     mtmd::context_ptr ctx;
@@ -5750,11 +5806,28 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
+        // on_demand keeps projector weights in host memory, so only reserve the compute buffers and room for the weight copies on GPU
+        // without a host buffer type the weights stay on the device (see mtmd_context)
         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
-        for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
-            if (m) {
-                for (auto & [dev, size] : m->mem_weights) {
-                    total_mem[dev] += size;
+        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        if (ctx_params.on_demand && device && ggml_backend_dev_host_buffer_type(device)) {
+            // the encoders share the scheduler and do not run at the same time
+            size_t headroom = 0;
+            for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m) {
+                    headroom = std::max(headroom, mtmd_on_demand_headroom(*m));
+                }
+            }
+            const size_t compute = total_mem[device];
+            total_mem[device] += headroom;
+            LOG_INF("%s: on demand: reserving %zu bytes on %s (compute buffer %zu + weight copies %zu)\n", __func__,
+                total_mem[device], ggml_backend_dev_name(device), compute, headroom);
+        } else {
+            for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m) {
+                    for (auto & [dev, size] : m->mem_weights) {
+                        total_mem[dev] += size;
+                    }
                 }
             }
         }

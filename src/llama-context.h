@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-sampler.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -70,6 +71,8 @@ struct llama_context {
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
+    uint32_t superbatch_width() const;
+    uint32_t moe_cache_graph_limit() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
@@ -160,10 +163,12 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret, bool tree = false, const llama_chonk_proposal * proposal = nullptr,
+                              bool   superbatch = false);
 
+    int process_layer_prompt(llama_memory_context_ptr & tail);
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, bool tree = false, llama_chonk_proposal * proposal = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -218,6 +223,19 @@ struct llama_context {
     llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    void chonk_runtime_status(struct llama_chonk_runtime_status & out) const;
+
+    // opt-in LLAMA_CHONK_PROFILE=1 telemetry accessors (read-only / no model state mutation)
+    bool   chonk_profile_snapshot_moe(struct llama_chonk_moe_snapshot & out) const;
+    bool   chonk_profile_snapshot_cuda(struct llama_chonk_cuda_snapshot & out) const;
+    size_t chonk_profile_drain_fills(struct llama_chonk_fill_event * out, size_t max_events, uint64_t * overflows_out) const;
+
+    // U3 SP-MoE speculative expert prefetch epoch hooks (no-op unless LLAMA_CHONK_SPMOE_PREFETCH=1)
+    void   chonk_spmoe_epoch_open (llama_seq_id seq_id);
+    void   chonk_spmoe_draft_hint (llama_seq_id seq_id, int32_t depth, llama_token prev_tok, llama_token proposed_tok);
+    void   chonk_spmoe_epoch_seal (llama_seq_id seq_id);
+    void   chonk_spmoe_epoch_close(llama_seq_id seq_id, int32_t kept_depth, bool mismatch);
 
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
@@ -438,6 +456,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    uint32_t pp_superbatch = 0; // reserved width for one causal NemoChonk prompt
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -457,6 +476,7 @@ private:
     };
 
     copy_experts_info copy_experts;
+    size_t ordinary_h2d = 0, ordinary_d2d = 0;
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
@@ -486,6 +506,65 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    // The active pair lives in gf_res_prev[1] and sched. Parked pairs are
+    // ordered oldest first. Each owns graph metadata, never a second arena
+    // of backend compute buffers.
+    struct decode_slot {
+        llm_graph_result_ptr result;
+        ggml_backend_sched_ptr sched;
+        std::vector<llama_sampler_graph_input> sampler_inputs;
+    };
+    static constexpr size_t decode_capacity = 8;
+    std::vector<decode_slot> decode_slots;
+    bool multi_shape = false;
+    using decode_epoch_fn = uint64_t (*)();
+    decode_epoch_fn decode_epoch = nullptr;
+    uint64_t decode_generation = 0;
+
+    // Why cached graphs were dropped, in the order of decode_clear_names.
+    enum decode_clear {
+        DECODE_CLEAR_RESERVE,     // new scheduler or graph reserve
+        DECODE_CLEAR_MEMORY,      // memory update, such as a KV shift
+        DECODE_CLEAR_LORA,
+        DECODE_CLEAR_TRAINING,
+        DECODE_CLEAR_LEASE,       // a prefill lease owns the scheduler
+        DECODE_CLEAR_EPOCH,       // the CUDA capture epoch moved
+        DECODE_CLEAR_REALLOC,     // the shared compute buffers were reallocated
+        DECODE_CLEAR_INELIGIBLE,  // a batch without outputs or above the graph limit, or an unsupported graph
+        DECODE_CLEAR_SAMPLER,     // a backend sampler without movable inputs
+        DECODE_CLEAR_FAILED,      // failed allocation or compute
+        DECODE_CLEAR_COUNT,
+    };
+    struct decode_cache_stats {
+        uint64_t hits   = 0; // the active graph or a parked one was reused
+        uint64_t misses = 0; // a cacheable graph was built
+        uint64_t evicts = 0; // the oldest graph made room
+        std::array<uint64_t, DECODE_CLEAR_COUNT> clears = {}; // times that cached graphs were dropped
+    } decode_stats;
+    LLAMA_API void count_decode_clear(decode_clear reason); // exported for the inline functions below
+    void log_decode_stats() const;
+
+    bool decode_cacheable = false;
+    void clear_decode_slots(decode_clear reason) {
+        if (multi_shape) {
+            count_decode_clear(reason);
+            // Parked slots were fenced when they left the active position.
+            decode_slots.clear();
+            gf_res_prev_active = nullptr;
+            decode_cacheable = false;
+        }
+    }
+    void check_decode_generation(bool leased, uint64_t epoch) {
+        const bool moved = epoch != decode_generation;
+        if (leased || graph_reuse_disable || moved ||
+                (gf_res_prev_active && !ggml_backend_sched_can_reuse(sched.get()))) {
+            clear_decode_slots(leased ? DECODE_CLEAR_LEASE : moved ? DECODE_CLEAR_EPOCH : DECODE_CLEAR_REALLOC);
+            decode_generation = epoch;
+        }
+    }
+    bool select_decode_slot(llm_graph_params & params, bool leased);
+
+    friend struct chonk_gf_cache_test;
     llm_graph_result * gf_res_prev_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)

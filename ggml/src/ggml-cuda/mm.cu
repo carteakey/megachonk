@@ -1,5 +1,7 @@
 #include "common-arch.cuh"
+#include <stdexcept>
 #include "common-context.cuh"
+#include "graph.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
@@ -9,6 +11,17 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+
+#if defined(CHONK_SM120A_MXFP4_TC) && CHONK_SM120A_MXFP4_TC
+#include "internal-ops.cuh"
+#define CHONK_MXFP4_MOE_IMPL
+#include "chonk-moe-cuda.cuh"
+
+bool ggml_cuda_sm120a_mxfp4_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * down,
+                                  bool softcap, float scale_in, float scale_out) {
+    return m131::dispatch(ctx, up, ggml_cuda_info().devices[ctx.device].cc, down, softcap, scale_in, scale_out);
+}
+#endif
 
 #include <cctype>
 #include <cstring>
@@ -457,6 +470,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+        if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+            ++prof.mm_cublas[ggml_cuda_graph_profile::width_bin(ne11)];
+        }
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
 
@@ -498,15 +514,24 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+            ++prof.mm_mmvq[ggml_cuda_graph_profile::width_bin(ne11)];
+        }
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }
     if (use_mmq_few) {
+        if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+            ++prof.mm_mmq_few[ggml_cuda_graph_profile::width_bin(ne11)];
+        }
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+            ++prof.mm_mmq[ggml_cuda_graph_profile::width_bin(ne11)];
+        }
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
@@ -516,6 +541,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+        ++prof.mm_cublas[ggml_cuda_graph_profile::width_bin(ne11)];
     }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
@@ -570,6 +598,24 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    // A static-bank graph must never fall through to a host read of route
+    // IDs, a verifier kernel or an architecture-specific precision override.
+    extern bool chonk_sweep_active(const ggml_backend_cuda_context &);
+    if (chonk_sweep_active(ctx)) {
+        if (src0->type != GGML_TYPE_MXFP4 || ggml_prec_get_src(dst, 1) != GGML_PREC_Q8 ||
+                !ggml_cuda_should_use_mmq(src0->type, cc, ne12, ne02)) {
+            throw std::runtime_error("single sweep requires device-only MXFP4 x Q8_1 MMQ");
+        }
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, nullptr);
+        return false;
+    }
+
+#if defined(CHONK_SM120A_MXFP4_TC) && CHONK_SM120A_MXFP4_TC
+    if (m131::dispatch(ctx, dst, cc)) {
+        return false; // No external weight scale folded.
+    }
+#endif
+
     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
@@ -590,27 +636,54 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+                        const size_t wb = ggml_cuda_graph_profile::width_bin(ne2);
+                        ++prof.mmid_mmvq[wb];
+                        if (src0->type == GGML_TYPE_MXFP4) {
+                            ++prof.mmid_mxfp4_mmvq[wb];
+                        }
+                    }
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
             } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+                if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+                    ++prof.mmid_mmvf[ggml_cuda_graph_profile::width_bin(ne2)];
+                }
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
         }
 
         if (use_mmq_few) {
+            if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+                const size_t wb = ggml_cuda_graph_profile::width_bin(ne2);
+                ++prof.mmid_mmq_few[wb];
+                if (src0->type == GGML_TYPE_MXFP4) {
+                    ++prof.mmid_mxfp4_mmq_few[wb];
+                }
+            }
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
             return false;
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+            if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+                const size_t wb = ggml_cuda_graph_profile::width_bin(ne2);
+                ++prof.mmid_mmq[wb];
+                if (src0->type == GGML_TYPE_MXFP4) {
+                    ++prof.mmid_mxfp4_mmq[wb];
+                }
+            }
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }
 
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+            if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+                ++prof.mmid_mmf[ggml_cuda_graph_profile::width_bin(ne2)];
+            }
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -625,6 +698,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+    if (auto & prof = ctx.stream_context().profile; prof.enabled) {
+        ++prof.mmid_sync_fallback[ggml_cuda_graph_profile::width_bin(ne2)];
+    }
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(nb12 % nb11 == 0);

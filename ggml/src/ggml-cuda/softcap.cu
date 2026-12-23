@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "softcap.cuh"
+#include "chonk-prefill.cuh"
 
 static __global__ void softcap_f32(const float * x, float * dst, const float scale, const float softcap, const int k) {
     ggml_cuda_pdl_lc();
@@ -35,5 +36,6 @@ void ggml_cuda_op_softcap(ggml_backend_cuda_context & ctx, ggml_tensor * dst, gg
     memcpy(&scale,   (float *) src->op_params + 0, sizeof(float));
     memcpy(&softcap, (float *) dst->op_params + 0, sizeof(float));
 
+    chonk_timing::scope timer(chonk_timing::hc, stream);
     softcap_f32_cuda(src0_d, dst_d, scale, softcap, ggml_nelements(src0), stream);
 }
