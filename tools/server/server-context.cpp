@@ -5474,17 +5474,17 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // break at the last user message, so that a different question can reuse everything before it
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            // a split costs one more expert sweep, so skip it when it would save little (see also llama.cpp#35473)
+                            // each split costs one more expert sweep: do not split at older user messages when a long chat
+                            // is read again, nor when it would save little (see also llama.cpp#35473)
                             constexpr int n_split_min = 1024;
                             const auto n_since_last = pos - (checkpoints.empty() ? 0 : checkpoints.back()->n_tokens);
 
-                            if (n_since_last >= n_split_min &&
-                                    (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
+                            if (pos == last_user_pos && n_since_last >= n_split_min) {
                                 break;
                             }
                         }
