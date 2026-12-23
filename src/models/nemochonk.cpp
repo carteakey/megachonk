@@ -353,6 +353,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        // DFlash 2 features are the normalized mixer inputs, not the raw residual streams
+        if (cparams.embeddings_layer_inp_attn) {
+            res->t_layer_inp[il] = cur;
+        }
         // Opt-in 0.000-KLD A05 / U3 SP-MoE cross-layer lookahead on mixer-only GDP blocks right before ATTN+MoE.
         if (!l.ffn_norm && il + 1 < n_layer) {
             const int32_t pre_cap = a05_cap > 0 ? a05_cap : (spmoe_on ? 4 : 0);
@@ -394,7 +398,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * out = read(model.hc_head_read, model.output_norm, -1);
+    if (cparams.embeddings_layer_inp_attn) {
+        res->t_layer_inp[n_layer] = out; // the final readout, before the output rows are selected
+    }
+    return out;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
