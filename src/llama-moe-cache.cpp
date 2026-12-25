@@ -2628,7 +2628,8 @@ struct llama_moe_cache::impl {
         int64_t                 cold_n_ff     = 0;
         ggml_backend_buffer_ptr dev_seq_buf;
         uint32_t *              dev_seq_ptr   = nullptr;
-        const ggml_type_traits_cpu * traits_weight = nullptr;
+        // of each expert tensor type: mixed IQ files (GSQ-RCO) change the type per layer and per matrix
+        std::array<const ggml_type_traits_cpu *, GGML_TYPE_COUNT> traits_by_type{};
         const ggml_type_traits_cpu * traits_q8 = nullptr;
         int32_t                 q8_width      = 32;
         size_t                  q8_blk_bytes  = 0;
@@ -3993,7 +3994,7 @@ struct llama_moe_cache::impl {
                         if (cold.q81) {
                             val = chonk_mxfp4_q8_1_dot(row, qx, n_in);
                         } else {
-                            hp.traits_weight->vec_dot((int) n_in, &val, 0, row, 0, qx, 0, 1);
+                            hp.traits_by_type[w_up->type]->vec_dot((int) n_in, &val, 0, row, 0, qx, 0, 1);
                         }
                         if (val <= 0.0f) {
                             tmp[j] = 0.0f;
@@ -4083,7 +4084,7 @@ struct llama_moe_cache::impl {
                         if (cold.q81) {
                             out[r] = chonk_mxfp4_q8_1_dot(row, h_q8, n_ff);
                         } else {
-                            hp.traits_weight->vec_dot((int) n_ff, &out[r], 0, row, 0, h_q8, 0, 1);
+                            hp.traits_by_type[w_dn->type]->vec_dot((int) n_ff, &out[r], 0, row, 0, h_q8, 0, 1);
                         }
                     }
                 }
@@ -4337,10 +4338,16 @@ struct llama_moe_cache::impl {
             auto * get_traits_fn = (const struct ggml_type_traits_cpu * (*)(enum ggml_type))
                 ggml_backend_reg_get_proc_address(cpu_reg, "ggml_get_type_traits_cpu");
             ggml_type wt = GGML_TYPE_MXFP4;
+            // these all take Q8_K activations, so layers and matrices of different types can share one pool
+            const auto is_iq = [](ggml_type t) {
+                return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S ||
+                       t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+            };
             if (iq_direct && !groups.empty() && !groups.front().ref.empty()) {
                 const auto t = groups.front().ref.front()->type;
-                if (t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_S) wt = t;
+                if (is_iq(t)) wt = t;
             }
+            const auto type_ok = [&](ggml_type t) { return wt == GGML_TYPE_MXFP4 ? t == wt : is_iq(t); };
             const auto qt = cold.q81 ? GGML_TYPE_Q8_1 : wt == GGML_TYPE_MXFP4 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q8_K;
             const int width = (int) ggml_blck_size(qt);
             const auto * t_mx = get_traits_fn ? get_traits_fn(wt) : nullptr;
@@ -4356,7 +4363,7 @@ struct llama_moe_cache::impl {
                 const bool has_scales = std::any_of(g.scale_rows.begin(), g.scale_rows.end(),
                     [](const auto & sr) { return sr[0] > 0 || sr[1] > 0; });
                 if (l.experts.size() != 2 || has_scales || (wt != GGML_TYPE_MXFP4 && g.n_scalar) ||
-                        l.experts[0]->type != wt || l.experts[1]->type != wt ||
+                        !type_ok(l.experts[0]->type) || !type_ok(l.experts[1]->type) ||
                         !ggml_is_contiguous(l.experts[0]) || !ggml_is_contiguous(l.experts[1]) ||
                         l.experts[0]->ne[0] % width != 0 || l.experts[0]->ne[1] % width != 0 ||
                         l.experts[1]->ne[0] != l.experts[0]->ne[1] || l.experts[1]->ne[1] != l.experts[0]->ne[0]) {
@@ -4365,6 +4372,17 @@ struct llama_moe_cache::impl {
                 }
                 if (n_in_c != 0 && (l.experts[0]->ne[0] != n_in_c || l.experts[0]->ne[1] != n_ff_c || l.experts[1]->ne[1] != n_out_c)) {
                     all_direct = false;
+                    break;
+                }
+                for (const ggml_tensor * w : { l.experts[0], l.experts[1] }) {
+                    const auto * t_w = cold.q81 ? t_mx : get_traits_fn(w->type);
+                    if (!cold.q81 && (!t_w || !t_w->vec_dot || t_w->vec_dot_type != qt)) {
+                        all_direct = false;
+                        break;
+                    }
+                    hp.traits_by_type[w->type] = t_w;
+                }
+                if (!all_direct) {
                     break;
                 }
                 l.direct_cold = true;
@@ -4418,7 +4436,6 @@ struct llama_moe_cache::impl {
                     hp.cold_n_in     = n_in_c;
                     hp.cold_n_ff     = n_ff_c;
                     hp.cold_n_out    = n_out_c;
-                    hp.traits_weight     = t_mx;
                     hp.traits_q8     = t_q8;
                     hp.q8_width      = width;
                     hp.q8_blk_bytes  = ggml_row_size(qt, width);
