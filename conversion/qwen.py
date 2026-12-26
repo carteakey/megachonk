@@ -905,7 +905,15 @@ class DFlashModel(Qwen3Model):
         self._target_is_inkling2 = False
         self._target_is_qwen4 = False
         self._target_is_qwen4_moe = False
-        if self.target_model_dir is not None:
+        # NemoChonk ships in the Mistral format: params.json and tekken.json, no config.json
+        self._nemochonk_pattern: str | None = None
+        if self.target_model_dir is not None and not (self.target_model_dir / "config.json").is_file() \
+                and (self.target_model_dir / "params.json").is_file():
+            params = ModelBase.load_hparams(self.target_model_dir, True)
+            self._nemochonk_pattern = params.get("hybrid_layer_pattern")
+            if self._nemochonk_pattern is None:
+                raise ValueError("DFlash: the Mistral-format target is not a NemoChonk model")
+        elif self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
             from . import get_model_class
@@ -931,6 +939,12 @@ class DFlashModel(Qwen3Model):
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
         original_dir = self.dir_model
         self.dir_model = self.target_model_dir
+
+        if self._nemochonk_pattern is not None:
+            self._set_vocab_mistral()
+            self.dir_model = original_dir
+            self.gguf_writer.add_mask_token_id(self.hparams["dflash_config"]["mask_token_id"])
+            return
 
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
@@ -996,7 +1010,7 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
+        if embedding_scale is None and self.target_model_dir is not None and self._nemochonk_pattern is None:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
@@ -1010,13 +1024,20 @@ class DFlashModel(Qwen3Model):
             # Inkling ids count loop visits, the last one is the final norm output
             if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
-            extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            if self._nemochonk_pattern is not None:
+                extract_layer_ids = self._nemochonk_blocks(target_layer_ids)
+            else:
+                extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         # which target hidden state the draft was trained on: the layer input (default) or the attention input.
         # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
         # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
         tap_mode = dflash_config.get("feature_tap_mode")
+        if self._nemochonk_pattern is not None:
+            if (mode := dflash_config.get("tap_mode")) != "readout":
+                raise ValueError(f"NemoChonk DFlash2: unsupported tap_mode {mode!r}")
+            tap_mode = "attn_mix"
         if tap_mode is None and self._target_is_qwen4_moe:
             tap_mode = "attn_mix"
         if tap_mode is not None:
@@ -1106,8 +1127,20 @@ class DFlashModel(Qwen3Model):
         self.hparams["has_embed_tokens"] = True
         yield embedding_name, embeddings
 
+    def _nemochonk_blocks(self, target_layer_ids: list[int]) -> list[int]:
+        # The ids count mixers and FFNs separately, a GGUF block is a mixer with its FFN.
+        # An id names the input of that mixer, the id past the end names the final readout.
+        pattern = self._nemochonk_pattern
+        assert pattern is not None
+        blocks = []
+        for i in target_layer_ids:
+            if i != len(pattern) and (not 0 <= i < len(pattern) or pattern[i] not in "M*"):
+                raise ValueError(f"NemoChonk DFlash2: target layer {i} is not a mixer")
+            blocks.append(sum(c in "M*" for c in pattern[:i]))
+        return blocks
+
     def _target_uses_mrope(self) -> bool:
-        if self.target_model_dir is None:
+        if self.target_model_dir is None or self._nemochonk_pattern is not None:
             return False
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)
