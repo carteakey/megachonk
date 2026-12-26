@@ -5552,7 +5552,11 @@ private:
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (spans.is_user_start(n_done)) {
                             const auto & checkpoints = slot.prompt.checkpoints;
-                            if (n_done == last_user_pos || checkpoints.empty() || n_done > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // a split costs one more expert sweep, so skip it when it would save little (see also llama.cpp#35473)
+                            constexpr int n_split_min = 1024;
+                            const auto n_since_last = n_done - (checkpoints.empty() ? 0 : checkpoints.back()->n_tokens);
+                            if (n_since_last >= n_split_min &&
+                                    (n_done == last_user_pos || checkpoints.empty() || n_done > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 return true;
                             }
                         }
