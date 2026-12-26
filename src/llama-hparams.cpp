@@ -274,7 +274,8 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        // the compact state is only read by the rectangular delta-product op (see ggml_gated_delta_product)
+        return ssm_gdp_compact_state ? ssm_d_state * ssm_d_inner : ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size

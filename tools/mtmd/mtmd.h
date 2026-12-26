@@ -133,6 +133,9 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // with a GPU: projector weights in host memory, compute buffers freed after the warmup and every encode (default: false)
+    bool on_demand;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

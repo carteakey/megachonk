@@ -18,6 +18,18 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
+    # M131 begin
+    option(CHONK_SM120A_MXFP4_TC "Build experimental routed MXFP4 x MXFP8 kernel" OFF)
+    if (CHONK_SM120A_MXFP4_TC)
+        # Check before the backend promotes plain 120 to 120a.
+        if (NOT "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES OR
+            CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120(-real|-virtual)?(;|$)" OR
+            CUDAToolkit_VERSION VERSION_LESS "12.8")
+            message(FATAL_ERROR "CHONK_SM120A_MXFP4_TC needs CUDA >=12.8 and explicit 120a-real without generic 120")
+        endif()
+    endif()
+    # M131 end
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
@@ -112,10 +124,12 @@ if (CUDAToolkit_FOUND)
     endif()
     message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} CMAKE_CUDA_ARCHITECTURES_NATIVE=${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
 
-    file(GLOB   GGML_HEADERS_CUDA "*.cuh")
+    file(GLOB   GGML_HEADERS_CUDA "*.cuh" "chonk/*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
-    file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    file(GLOB   GGML_SOURCES_CUDA CONFIGURE_DEPENDS "*.cu" "chonk/*.cu")
+    # chonk/gated-delta-net-mma.cu replaces it
+    list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "ggml-cuda/gated-delta-net-mma\\.cu$")
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -130,6 +144,34 @@ if (CUDAToolkit_FOUND)
                             )
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
+
+    if (CHONK_SM120A_MXFP4_TC)
+        target_compile_definitions(ggml-cuda PRIVATE CHONK_SM120A_MXFP4_TC=1)
+    endif()
+
+    # Registered with CTest in tests/CMakeLists.txt. Only the mxfp8 suite has device code of its own.
+    if (LLAMA_BUILD_TESTS AND NOT GGML_BACKEND_DL AND
+        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/chonk/test-chonk-gpu-sparse-down.cu")
+        add_executable(test-chonk-gpu-sparse-down ../../../tests/chonk/test-chonk-gpu-sparse-down.cu chonk/sparse-down.cu)
+        set_target_properties(test-chonk-gpu-sparse-down PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+        target_include_directories(test-chonk-gpu-sparse-down PRIVATE . .. ../../include)
+        target_link_libraries(test-chonk-gpu-sparse-down PRIVATE ggml-base ggml-cuda CUDA::cudart)
+        set_property(SOURCE mm.cu APPEND PROPERTY COMPILE_DEFINITIONS CHONK_SPARSE_DOWN_TEST)
+    endif()
+    if (LLAMA_BUILD_TESTS AND NOT GGML_BACKEND_DL AND
+        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/chonk/test-chonk-cuda.cu")
+        add_executable(test-chonk-cuda ../../../tests/chonk/test-chonk-cuda.cu)
+        set_target_properties(test-chonk-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+        target_compile_definitions(test-chonk-cuda PRIVATE GGML_USE_CUDA)
+        target_include_directories(test-chonk-cuda PRIVATE . .. ../../include)
+        target_link_libraries(test-chonk-cuda PRIVATE ggml-base ggml-cuda CUDA::cudart)
+        if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8" AND "120a-real" IN_LIST CMAKE_CUDA_ARCHITECTURES)
+            set_target_properties(test-chonk-cuda PROPERTIES CUDA_ARCHITECTURES 120a-real)
+            target_compile_definitions(test-chonk-cuda PRIVATE CHONK_TEST_MXFP8)
+            target_compile_options(test-chonk-cuda PRIVATE -use_fast_math)
+            target_link_libraries(test-chonk-cuda PRIVATE CUDA::cublas CUDA::cublasLt)
+        endif()
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)

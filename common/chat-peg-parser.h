@@ -7,6 +7,18 @@
 #include <optional>
 #include <vector>
 
+// The text at the open end of a partial message, when more of it only appends to one field of the mapped message
+struct common_chat_peg_open_text {
+    enum kind_type { NONE, REASONING, CONTENT, TOOL_ARGS, TOOL_ARG_STRING };
+
+    kind_type kind  = NONE;
+    size_t    start = 0; // of the text in the input
+    size_t    end   = 0; // the text is mapped up to here
+
+    // Map the input up to new_end, returns what that appends to msg
+    common_chat_msg_diff extend(std::string_view input, size_t new_end, const common_chat_msg & msg);
+};
+
 class common_chat_peg_mapper {
   public:
     common_chat_msg & result;
@@ -17,6 +29,9 @@ class common_chat_peg_mapper {
 
     virtual void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result);
     virtual void map(const common_peg_ast_node & node);
+
+    // Call after from_ast()
+    common_chat_peg_open_text open_text(const common_peg_ast_arena & arena, const common_peg_parse_result & result) const;
   protected:
     virtual std::string normalize_container_value(const std::string & input);
   private:

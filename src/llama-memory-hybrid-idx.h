@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chonk/llama-kpool-bank.h"
 #include "llama-memory-hybrid.h"
 
 #include <array>
@@ -22,6 +23,10 @@ public:
                             /* attn */
                 ggml_type   type_k,
                 ggml_type   type_v,
+                            /* indexer */
+                ggml_type   type_k_idx,
+                 uint32_t   n_ubatch_compact, // > 0: compact k-pool layout (llama_kpool_bank) for ubatches of this size
+                            /* attn */
                      bool   v_trans,
                  uint32_t   kv_size,
                  uint32_t   n_swa,
@@ -58,6 +63,9 @@ public:
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
+    // the compact layout has no raw keys to regroup, see seq_add
+    bool get_can_shift() const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -77,7 +85,17 @@ public:
     // llama_memory_hybrid_idx specific API
     //
 
-    llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer, or with the compact layout
+
+    // the compact k-pool index (CHONK_QSA_COMPACT), it replaces the indexer cache. nullptr otherwise
+    const llama_kpool_bank * get_bank() const { return bank.get(); }
+
+    // the cache whose cells define the pools: the indexer cache, or the attention cache with the compact layout
+    // both hold the same tokens cell for cell. nullptr when the model carries no indexer
+    llama_kv_cache * get_mem_kpool() const;
+
+    // account for the ubatch that the attention cache has just taken
+    void bank_append(const llama_ubatch & ubatch);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -127,7 +145,18 @@ private:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    const ggml_type type_idx; // rows of mem_idx
+
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    llama_memory_bufs bank_bufs;
+    std::unique_ptr<llama_kpool_bank> bank;
+
+    // the compact layout takes one text sequence that only grows at its end
+    bool bank_accepts(const std::vector<llama_ubatch> & ubatches) const;
+
+    // ranks of the tokens with positions [p0, p1)
+    std::pair<uint32_t, uint32_t> bank_ranks(llama_pos p0, llama_pos p1);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -201,8 +230,15 @@ public:
     // llama_memory_hybrid_idx_context specific API
     //
 
-    // nullptr with no indexer
+    // nullptr with no indexer, or with the compact layout
     const llama_kv_cache_context * get_idx() const;
+
+    // nullptr unless the compact layout is on
+    const llama_kpool_bank * get_bank() const;
+
+    // either layout
+    bool     has_indexer() const;
+    uint32_t get_idx_n_kv() const; // cells that the pool members index into
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

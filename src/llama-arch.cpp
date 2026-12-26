@@ -98,6 +98,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GLM4,             "glm4"             },
     { LLM_ARCH_GLM4_MOE,         "glm4moe"          },
     { LLM_ARCH_GLM_DSA,          "glm-dsa"          },
+    { LLM_ARCH_GLM_LOOP,         "glm-loop"         },
     { LLM_ARCH_BITNET,           "bitnet"           },
     { LLM_ARCH_T5,               "t5"               },
     { LLM_ARCH_T5ENCODER,        "t5encoder"        },
@@ -140,6 +141,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_HY_V3,            "hy_v3"            },
     { LLM_ARCH_HY_V4,            "hy_v4"            },
     { LLM_ARCH_HY_V4_FLASH,      "hy_v4_flash"      },
+    { LLM_ARCH_HY_V4_FLASH_DFLY, "hy_v4_flash_dfly" },
     { LLM_ARCH_SMOLLM3,          "smollm3"          },
     { LLM_ARCH_OPENAI_MOE,       "gpt-oss"          },
     { LLM_ARCH_LFM2,             "lfm2"             },
@@ -478,6 +480,31 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LILICORR_FACTOR_DIM,        "lilicorr.factor_dim"       },
     { LLM_KV_LILICORR_MLP_HIDDEN_SIZE,   "lilicorr.mlp_hidden_size"  },
 
+    { LLM_KV_DFLY2_BLOCK_SIZE,                         "dfly2.block_size"                         },
+    { LLM_KV_DFLY2_MASK_TOKEN_ID,                      "dfly2.mask_token_id"                      },
+    { LLM_KV_DFLY2_TARGET_KV_LAYERS,                   "dfly2.target_kv_layers"                   },
+    { LLM_KV_DFLY2_TARGET_INDEX_LAYERS,                "dfly2.target_index_layers"                },
+    { LLM_KV_DFLY2_TARGET_INDEX_TOPK,                  "dfly2.target_index_topk"                  },
+    { LLM_KV_DFLY2_CONTEXT_LOCAL_WINDOW,               "dfly2.context_local_window"               },
+    { LLM_KV_DFLY2_MTP_FUSION,                         "dfly2.mtp_fusion"                         },
+    { LLM_KV_DFLY2_SAMPLE_FROM_ANCHOR,                 "dfly2.sample_from_anchor"                 },
+    { LLM_KV_DFLY2_ATTN_POST_PROJ_NORM,                "dfly2.attn_post_proj_norm"                },
+    { LLM_KV_DFLY2_ATTN_CAUSAL,                        "dfly2.attn_causal"                        },
+    { LLM_KV_DFLY2_GATED_MLA,                          "dfly2.gated_mla"                          },
+    { LLM_KV_DFLY2_LEARNABLE_SINK,                     "dfly2.learnable_sink"                     },
+    { LLM_KV_DFLY2_HAS_OWN_LM_HEAD,                    "dfly2.has_own_lm_head"                    },
+    { LLM_KV_DFLY2_ENABLE_LM_HEAD_FP32,                "dfly2.enable_lm_head_fp32"                },
+    { LLM_KV_DFLY2_ENABLE_HIDDEN_CORRECTION,           "dfly2.enable_hidden_correction"           },
+    { LLM_KV_DFLY2_ENABLE_LOGIT_CORRECTION,            "dfly2.enable_logit_correction"            },
+    { LLM_KV_DFLY2_LOGIT_CORRECTION_RANK,              "dfly2.logit_correction_rank"              },
+    { LLM_KV_DFLY2_LOGIT_CORRECTION_INTERMEDIATE_SIZE, "dfly2.logit_correction_intermediate_size" },
+    { LLM_KV_DFLY2_LOGIT_CORRECTION_NUM_SLOTS,         "dfly2.logit_correction_num_slots"         },
+    { LLM_KV_DFLY2_ENABLE_CONFIDENCE_HEAD,             "dfly2.enable_confidence_head"             },
+    { LLM_KV_DFLY2_CONFIDENCE_HEAD_WITH_LC,            "dfly2.confidence_head_with_lc"            },
+    { LLM_KV_DFLY2_TARGET_ARCH,                        "dfly2.target_arch"                        },
+    { LLM_KV_DFLY2_TARGET_NUM_HIDDEN_LAYERS,           "dfly2.target_num_hidden_layers"           },
+    { LLM_KV_DFLY2_TARGET_HIDDEN_SIZE,                 "dfly2.target_hidden_size"                 },
+
     { LLM_KV_SHORTCONV_L_CACHE, "%s.shortconv.l_cache" },
     // sentence-transformers dense modules feature dims
     { LLM_KV_DENSE_2_FEAT_IN,        "%s.dense_2_feat_in"  },
@@ -614,6 +641,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_LATENT_UP,                          "blk.%d.ffn_latent_up" },
     { LLM_TENSOR_FFN_POST_CONV,                          "blk.%d.ffn_post_conv" },
     { LLM_TENSOR_FFN_RES_QUERY,                          "blk.%d.ffn_res_query" },
+    { LLM_TENSOR_LOOP_GATE_0,                            "loop_gate_0" },
+    { LLM_TENSOR_LOOP_GATE_1,                            "loop_gate_1" },
     { LLM_TENSOR_LOOP_MSG_QUERY,                         "blk.%d.loop_msg_query" },
     { LLM_TENSOR_LOOP_Q_CTRL_DOWN,                       "blk.%d.loop_q_ctrl_down" },
     { LLM_TENSOR_LOOP_Q_CTRL_GAIN,                       "blk.%d.loop_q_ctrl_gain" },
@@ -970,6 +999,20 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_LILICORR_OUT_HEAD,                      "lilicorr.out_head" },
     { LLM_TENSOR_LILICORR_IN_HEAD,                       "lilicorr.in_head" },
     { LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD,               "lilicorr.anchor_out_head" },
+    { LLM_TENSOR_DFLY2_MTP_ENORM,                        "dfly2.mtp_enorm" },
+    { LLM_TENSOR_DFLY2_MTP_HNORM,                        "dfly2.mtp_hnorm" },
+    { LLM_TENSOR_DFLY2_MTP_EH_PROJ,                      "dfly2.mtp_eh_proj" },
+    { LLM_TENSOR_DFLY2_MTP_GATE,                         "dfly2.mtp_gate" },
+    { LLM_TENSOR_DFLY2_MTP_GATE1,                        "dfly2.mtp_gate1" },
+    { LLM_TENSOR_DFLY2_MTP_GATE2,                        "dfly2.mtp_gate2" },
+    { LLM_TENSOR_DFLY2_LC_HIDDEN_NORM,                   "dfly2.lc_hidden_norm" },
+    { LLM_TENSOR_DFLY2_LC_EMBED_NORM,                    "dfly2.lc_embed_norm" },
+    { LLM_TENSOR_DFLY2_LC_GATE,                          "dfly2.lc_gate" },
+    { LLM_TENSOR_DFLY2_LC_UP,                            "dfly2.lc_up" },
+    { LLM_TENSOR_DFLY2_LC_DOWN,                          "dfly2.lc_down" },
+    { LLM_TENSOR_DFLY2_LC_OUT,                           "dfly2.lc_out" },
+    { LLM_TENSOR_DFLY2_LC_SLOT_SCALE,                    "dfly2.lc_slot_scale" },
+    { LLM_TENSOR_DFLY2_CONF_PROJ,                        "dfly2.conf_proj" },
     { LLM_TENSOR_CCA_CONV_GRP,                           "blk.%d.cca_conv_grp" },
     { LLM_TENSOR_CCA_TEMP,                               "blk.%d.cca_temp" },
     { LLM_TENSOR_RES_SCALE_IN,                           "res_scale_in" },
@@ -1322,6 +1365,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_LATENT_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_POST_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
     {LLM_TENSOR_FFN_RES_QUERY,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_GATE_0,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_GATE_1,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_MSG_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_Q_CTRL_DOWN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_Q_CTRL_GAIN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1417,6 +1462,20 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_LILICORR_OUT_HEAD,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LILICORR_IN_HEAD,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD,   {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_MTP_ENORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_MTP_HNORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_MTP_EH_PROJ,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_MTP_GATE,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_MTP_GATE1,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_MTP_GATE2,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_LC_HIDDEN_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_LC_EMBED_NORM,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_LC_GATE,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_LC_UP,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_LC_DOWN,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_LC_OUT,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY2_LC_SLOT_SCALE,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY2_CONF_PROJ,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
 
     {LLM_TENSOR_CCA_CONV_GRP,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CCA_TEMP,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -1593,6 +1652,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_GRANITE_SWITCH:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_FLASH_DFLY:
         case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_INKLING2:
@@ -1628,9 +1688,11 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_HY_V4:
         case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_HY_V4_FLASH_DFLY:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_COHERE_ASR_V2:
@@ -1683,6 +1745,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF2:
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_VLLM_DECISION2:
             return false;

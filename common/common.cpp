@@ -6,7 +6,9 @@
 #include "common.h"
 
 #include "../src/llama-ext.h"
+#include "../src/chonk/chonk-prefill.h"
 
+#include "chonk-fit.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -1272,6 +1275,7 @@ void common_moe_cache_fit(common_params & params) {
     // a context size that is not given: --fit gives each sequence the context that the model was trained with, see common_fit_params
     // without --fit the sequences have it together, which is what a context of size 0 is measured with
     uint32_t n_ctx_fit = 0; // not known before the first measurement
+    bool warned_dft = false; // the draft is measured with every candidate, warn once
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
         uint32_t n_skip       = 0;
@@ -1305,13 +1309,41 @@ void common_moe_cache_fit(common_params & params) {
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                common_device_memory_data_vec mem_dft;
+                try {
+                    const common_fit_target target = { paths, mparams, cparams };
+                    mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                        n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level, &target);
+                } catch (const std::exception & e) {
+                    // the main model is measured: keep its fit, with a reservation for the draft
+                    // an MTP context runs on the weights of the main model, which are counted already
+                    std::vector<size_t> reserve(m.devs.size(), 0);
+                    if (has_draft) {
+                        reserve = common_fit_draft_reserve(params_dft.model.get_paths(), mparams_dft, m.devs);
+                    }
+                    size_t reserve_max = 0;
+                    for (size_t i = 0; i < m.devs.size(); i++) {
+                        m.mem[i].model += reserve[i];
+                        reserve_max = std::max(reserve_max, reserve[i]);
+                    }
+                    if (!warned_dft) {
+                        LOG_WRN("%s: failed to measure the memory of the draft (%s), reserving %zu MiB on each device that it may use: "
+                                "this covers its weights only, its context and compute buffers must fit in the margin (see -fitt)\n",
+                                __func__, e.what(), (size_t) (reserve_max/MiB));
+                        warned_dft = true;
+                    }
+                    return true;
+                }
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
                     m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
                 for (size_t j = 0; j < devs_dft.size(); j++) {
+                    if (!warned_dft && std::find(m.devs.begin(), m.devs.end(), devs_dft[j]) == m.devs.end()) {
+                        LOG_WRN("%s: the draft uses %s, which the main model does not use: its memory there is not part of the fit\n",
+                                __func__, ggml_backend_dev_name(devs_dft[j]));
+                        warned_dft = true;
+                    }
                     for (size_t i = 0; i < m.devs.size(); i++) {
                         if (devs_dft[j] == m.devs[i]) {
                             m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
@@ -1333,8 +1365,11 @@ void common_moe_cache_fit(common_params & params) {
         return true;
     };
 
-    auto margin = [&](size_t i) {
-        return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+    const bool pp_layer_major = chonk_pp::enabled();
+    auto margin = [&](const measurement & model, size_t i) {
+        int64_t m = (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+        m += (int64_t) params.mmproj_reserve.for_device(model.devs[i]);
+        return chonk_pp::fit_margin(m, model.mem[i].total, pp_layer_major);
     };
     auto used = [](const common_device_memory_data & d) {
         return (int64_t) (d.model + d.context + d.compute);
@@ -1351,13 +1386,23 @@ void common_moe_cache_fit(common_params & params) {
         }
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
     };
-    // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
+    // what device i has left after the margin, and a configurable reserve (default 64 MiB) so --fit still sees the margin when free memory moves a little
     // the free memory of an integrated GPU is the RAM, which the host weights need too
     // dft_own: a draft context does not share the compute buffers of the main context
+    const int64_t fit_reserve_mib = [&]() -> int64_t {
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_FIT_RESERVE_MIB"); env != nullptr && *env != '\0') {
+            char * end = nullptr;
+            const long v = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 0 && v <= 256) {
+                return (int64_t) v;
+            }
+        }
+        return 64;
+    }();
     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
         const auto & host = m.mem.back();
-        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
+        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute + params.mmproj_reserve.host) : 0;
+        return m.mem[i].free - used(m.mem[i]) - margin(m, i) - fit_reserve_mib*MiB - shared - (dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
     auto room = [&](const measurement & m, bool dft_own = false) {
@@ -1432,7 +1477,7 @@ void common_moe_cache_fit(common_params & params) {
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+            fits      = fits && room_dev(m, i) + fit_reserve_mib*MiB >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
@@ -1473,6 +1518,8 @@ void common_moe_cache_fit(common_params & params) {
     for (size_t i = 0; i < m.devs.size(); i++) {
         n_lent = std::min(n_lent, m.mem[i].moe_borrow_n_tokens);
     }
+    // Probe wide caches for draft buffer accounting without increasing the automatic ubatch.
+    const bool probe_wide = n_lent == 31 && (params.n_parallel == 32 || params.n_parallel == 64);
     if ((uint32_t) std::max(params.n_parallel, 1) > n_lent) {
         n_lent = 0;
     }
@@ -1481,7 +1528,7 @@ void common_moe_cache_fit(common_params & params) {
     measurement m_cache; // the last measurement with the cache in place, without one if there is none
     auto measure_lent = [&](const measurement & m) {
         m_cache = m;
-        if (n_lent == 0 || params.n_ubatch <= (int32_t) n_lent) {
+        if ((!probe_wide && n_lent == 0) || params.n_ubatch <= (probe_wide ? params.n_parallel : (int32_t) n_lent)) {
             return (int64_t) 0;
         }
         const int64_t size = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
@@ -1557,7 +1604,7 @@ void common_moe_cache_fit(common_params & params) {
         igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
-    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
+    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute + params.mmproj_reserve.host);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
         if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
@@ -1574,19 +1621,20 @@ void common_moe_cache_fit(common_params & params) {
     const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
         params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
-    // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
-    // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
-    // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
-    // the compute buffers that are lent to the cache hold experts during generation too
+    // CPU share: not chosen here, it stays 0. Pinned CUDA host experts upload at link speed, so the tune hint is
+    // only printed for unpinned experts when the cache holds less than half of them and RAM can hold the host weights.
+    // The compute buffers that are lent to the cache hold experts during generation too.
     const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
     const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
     bool tune_hint = false;
     if (!keep.cpu_share) {
         // not on an integrated GPU: the device copies the misses within the RAM, faster than the CPU computes them
+        // not with pinned CUDA experts: pinned H2D runs at full link speed and a CPU share slows prefill and decode
         // not with host experts that the RAM cannot hold: the CPU would read them from the file
-        tune_hint  = !igpu && cached < 0.5 && (pinned || (ram_avail > 0 && ram_need <= ram_avail));
-        line_share = string_format("%.2f (not measured on this machine)", (double) params.moe_cache_cpu_share);
+        tune_hint  = !igpu && !pinned && cached < 0.5 && ram_avail > 0 && ram_need <= ram_avail;
+        line_share = string_format("%.2f (%s)", (double) params.moe_cache_cpu_share,
+            pinned ? "pinned CUDA experts stay on GPU" : "not measured on this machine");
     }
 
     // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
@@ -1653,8 +1701,8 @@ void common_moe_cache_fit(common_params & params) {
         params.moe_cache_size = (size_t) size;
         if (m.devs.size() == 1) {
             const auto & d = m.mem[0];
-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
+            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - %" PRId64 ", at most the %" PRId64 " MiB of host weights)",
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(m, 0)/MiB, fit_reserve_mib + 8, host_model/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
         }
@@ -1731,7 +1779,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        &params.mmproj_reserve);
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -2239,9 +2288,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
+    cparams.type_k_idx  = params.cache_type_k_idx;
+    cparams.image_input = !params.mmproj.path.empty();
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_bias        = params.moe_cache_bias;
+    cparams.moe_cache_bias_layers = params.moe_cache_bias_layers.empty() ? nullptr : params.moe_cache_bias_layers.c_str();
 
     return cparams;
 }

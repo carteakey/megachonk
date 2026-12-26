@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "chonk/chonk-indexer.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -2142,6 +2143,31 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+bool llama_kv_cache::has_strict_1d_pos(const llama_ubatch & ubatch, uint32_t n_kv) const {
+    if (n_kv > hparams.indexer_top_k || n_stream != 1 || ubatch.n_seqs_unq != 1 ||
+            ubatch.n_tokens == 0 || ubatch.pos == nullptr || ubatch.is_mixed()) {
+        return false;
+    }
+
+    const uint32_t nt    = ubatch.n_tokens;
+    const bool     is_2d = ubatch.is_pos_2d();
+    for (uint32_t i = 0; i < nt; ++i) {
+        const llama_pos p = ubatch.pos[i];
+        if (i > 0 && p <= ubatch.pos[i - 1]) {
+            return false;
+        }
+        if (is_2d) {
+            const llama_pos py = ubatch.pos[i + nt];
+            const llama_pos px = ubatch.pos[i + 2*nt];
+            if (px != p || py != p) {
+                return false;
+            }
+        }
+    }
+
+    return chonk::strict_1d_cells(v_cells[0], ubatch.seq_id_unq[0], n_kv, nt, is_2d);
+}
+
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
@@ -3298,4 +3324,11 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+bool llama_kv_cache_context::has_strict_1d_pos(const llama_ubatch & ubatch) const {
+    if (kv == nullptr || n_kv <= 0) {
+        return false;
+    }
+    return kv->has_strict_1d_pos(ubatch, (uint32_t) n_kv);
 }

@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "chonk/ops.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -2282,6 +2283,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_GATED_DELTA_NET:
             {
+                if (ggml_chonk_is_gdp(tensor)) {
+                    GGML_ASSERT(!tensor->src[6] && "sparse GDP requires the CUDA producer");
+                    ggml_compute_forward_gated_delta_product(params, tensor);
+                    break;
+                }
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
         case GGML_OP_LIGHTNING_INDEXER:
@@ -3227,6 +3233,12 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_GATED_DELTA_NET:
                     {
                         const int64_t S_v  = node->src[2]->ne[0];
+                        if (ggml_chonk_is_gdp(node)) {
+                            // the state, the delta and the converted k/q row of each thread
+                            const int64_t S_k = node->src[0]->ne[0];
+                            cur = (S_k*S_v + S_v + S_k) * sizeof(float) * n_tasks;
+                            break;
+                        }
                         const int64_t K    = ggml_get_op_params_i32(node, 0);
                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);

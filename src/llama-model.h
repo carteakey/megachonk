@@ -2,9 +2,11 @@
 
 #include "llama.h"
 #include "llama-arch.h"
+#include "chonk/llama-dualbank.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "chonk/memory-params.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -833,6 +835,10 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    ggml_type dual_iq = GGML_TYPE_COUNT;
+    std::map<int, chonk_db::layer> dual_layers;
+    std::unordered_map<const ggml_tensor *, chonk_db::projection> dual_projections;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -932,6 +938,9 @@ struct llama_model {
 
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
+    ggml_tensor * mtp_proxy = nullptr; // immutable 2-bit draft prefix
+    uint32_t mtp_hot = 0; // compact resident expert bank, separate NemoChonk draft only
+    std::vector<llama_token> draft_output_vocab_map; // NemoChonk prefix, indexed by output row
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
@@ -985,6 +994,9 @@ struct llama_model {
     std::vector<int32_t> target_layer_ids;
 
     std::vector<llama_layer> layers;
+
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
@@ -1080,7 +1092,7 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
-    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+    llama_memory_i * create_memory(const chonk::memory_params & params, const llama_cparams & cparams) const;
 
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
@@ -1137,6 +1149,9 @@ struct llama_model_base : public llama_model {
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // Prepare per-head F16 key and value projections from a fused MLA kv_b weight.
+    void split_mla_kv_b_f16(ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

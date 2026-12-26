@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY21,   // Hy4.1-flash DFly2.1 speculative decoding (target KV + sparse indexer sharing)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -194,6 +195,17 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
+
+inline bool is_model_draft_type(enum common_speculative_type t) {
+    return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE   ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3   ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP      ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH   ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK   ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2  ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY21;
+}
 
 // Grammar type enumeration
 enum common_grammar_type {
@@ -257,7 +269,7 @@ struct common_params_sampling {
     int32_t dry_allowed_length = 2;      // tokens extending repetitions beyond this receive penalty
     int32_t dry_penalty_last_n = 64;     // how many tokens to scan for repetitions (0 = disable penalty)
     float   adaptive_target    = -1.0f;  // select tokens near this probability (valid range 0.0 to 1.0; negative = disabled)
-    float   adaptive_decay     = 0.90f;  // EMA decay for adaptation; history ≈ 1/(1-decay) tokens (0.0 - 0.99)
+    float   adaptive_decay     = 0.90f;  // EMA decay for adaptation; history ~ 1/(1-decay) tokens (0.0 - 0.99)
     int32_t mirostat           = 0;      // 0 = disabled, 1 = mirostat, 2 = mirostat 2.0
     float   top_n_sigma        = -1.00f; // -1.0 = disabled
     float   mirostat_tau       = 5.00f;  // target entropy
@@ -349,6 +361,10 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    bool n_max_explicit = false;
+    int32_t cold_verify_cap = 0; // opt-in single-slot MTP proposals, excluding seed
+    int32_t mtp_tail_cap = 0; // total proposals including suffix, zero follows n_max
+    int32_t pattern_tail_cap = 0; // proposals of CHONK_SUFFIX_PATTERNS=1, zero when it is off
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -357,6 +373,8 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+
+    bool full_block = false; // DFlash2: keep the trained full draft block geometry and truncate only the returned prefix (default: off)
 
     common_params_model mparams;
 
@@ -401,6 +419,7 @@ struct common_params_speculative_ngram_cache {
 };
 
 struct common_params_speculative {
+    bool suffix_hybrid = false;
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
     double synth_len = -1.0;
@@ -416,6 +435,12 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    bool chonk_tree = false;
+
+    // decoupled target recurrent rollback reserve (0 = legacy: follow draft.n_max)
+    // allows wide exact-match / ngram verification without raising neural draft.n_max
+    int32_t n_rs_seq_max = 0;
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
@@ -425,16 +450,23 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        const bool needs_draft_rs = std::any_of(types.begin(), types.end(), [&](auto t) {
+            return is_model_draft_type(t) && t != COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+        });
+        const bool has_ngram = std::any_of(types.begin(), types.end(), [&](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE  ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K   ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD     ||
+                   t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t base = needs_draft_rs ? (uint32_t) std::max(0, draft.n_max) : 0u;
+        if (n_rs_seq_max > 0 && (needs_draft_rs || has_ngram)) {
+            const uint32_t req = (uint32_t) std::min(n_rs_seq_max, 63);
+            base = std::max(base, req);
+        }
+        return base;
     }
 };
 
@@ -482,6 +514,25 @@ struct lr_opt {
 };
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
+
+// Model device order can differ from the backend registry (e.g. --device or --main-gpu).
+struct common_mmproj_reserve {
+    std::map<ggml_backend_dev_t, size_t> gpu;
+    size_t host = 0;
+
+    void add(bool use_gpu, ggml_backend_dev_t dev, enum ggml_backend_dev_type type, size_t bytes) {
+        if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            host += bytes;
+        } else if (use_gpu && (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            gpu[dev] += bytes;
+        }
+    }
+
+    size_t for_device(ggml_backend_dev_t dev) const {
+        const auto it = gpu.find(dev);
+        return it == gpu.end() ? 0 : it->second;
+    }
+};
 
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
@@ -603,6 +654,14 @@ struct common_params {
     bool escape            = true;  // escape "\n", "\r", "\t", "\'", "\"", and "\\"
     bool multiline_input   = false; // reverse the usage of `\`
     bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
+    bool chonk_batch_1k = false;
+    bool chonk_turbo = false;
+    bool chonk_bevy = false;
+    bool chonk_decode_priority = false;
+    bool chonk_multi_slot = true; // merge -np 8/16/32 decode waves; LLAMA_CHONK_MULTI_SLOT=0 disables
+    int32_t chonk_coalesce_ms = -1; // use profile default
+    int32_t chonk_draft_cutoff = 8;
+    bool chonk_draft_cutoff_explicit = false;
     bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
     bool no_perf           = false; // disable performance metrics
     bool show_timings      = true;  // show timing information on CLI
@@ -625,9 +684,12 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type cache_type_k_idx = GGML_TYPE_COUNT; // QSA indexer key cache data type (qwen4exp), GGML_TYPE_COUNT = auto
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    float  moe_cache_bias      = -1.0f; // NON-EXACT, see llama_context_params::moe_cache_bias, negative = not given
+    std::string moe_cache_bias_layers;  // empty = not given
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
     // parameters set by the user, which moe_cache_fit keeps
@@ -644,7 +706,9 @@ struct common_params {
 
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
+    common_mmproj_reserve mmproj_reserve;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_on_demand = false;              // see --mmproj-on-demand
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"

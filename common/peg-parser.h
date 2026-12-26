@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "trie.h"
 
+#include <algorithm>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -130,6 +131,12 @@ class common_peg_ast_arena {
 
     void clear() { nodes_.clear(); }
 
+    // Drop every node from n on
+    void truncate(size_t n) { nodes_.resize(std::min(n, nodes_.size())); }
+
+    // Point the text of every node at input, for when the input they were made from has moved
+    void rebase(std::string_view input);
+
     void visit(common_peg_ast_id id, const common_peg_ast_visitor & visitor) const;
     void visit(const common_peg_parse_result & result, const common_peg_ast_visitor & visitor) const;
 
@@ -205,6 +212,42 @@ struct common_peg_tokens {
     llama_token token_id(const std::string & text) const;
 };
 
+// Work of one parser at one position that no later input can change
+struct common_peg_checkpoint {
+    size_t pos         = 0; // the parser resumes here
+    int    match_count = 0; // repetition: matches before pos
+    int    rule_height = 0; // repetition: levels of rules entered below it
+
+    std::vector<common_peg_ast_id>       nodes;
+    std::vector<common_peg_invalid_utf8> invalid_utf8;
+};
+
+// Carries work over to the next parse when the input only grows at its end.
+//
+// Every parser reports when its result depends on where the input ends (hit_end). A result without such a report
+// is final, so the unbounded parsers (until, string and repetition) leave a checkpoint behind their last final step
+// and the next parse resumes from there.
+struct common_peg_incremental {
+    std::unordered_map<uint64_t, common_peg_checkpoint> checkpoints;
+
+    size_t n_ast_keep = 0; // the checkpoints refer to AST nodes below this one
+    size_t n_end_hits = 0; // reports in the current parse
+
+    int rule_level = 0; // rules being parsed
+    int rule_peak  = 0; // highest rule_level so far
+
+    // The until or string parser that ran into the end of the input
+    common_peg_parser_id scan_id    = COMMON_PEG_INVALID_PARSER_ID;
+    size_t               scan_start = 0;
+
+    static uint64_t key(common_peg_parser_id id, size_t start) { return ((uint64_t) id << 40) ^ (uint64_t) start; }
+
+    common_peg_checkpoint * find(common_peg_parser_id id, size_t start) {
+        auto it = checkpoints.find(key(id, start));
+        return it != checkpoints.end() ? &it->second : nullptr;
+    }
+};
+
 struct common_peg_parse_context {
     std::string input;               // [h,   e,  l,  l,  o,  _,  w,  o,  r,  l,  d]
     std::vector<llama_token> tokens; // [id, -1, -1, -1, -1, id, -1, -1, -1, -1, -1]
@@ -213,6 +256,8 @@ struct common_peg_parse_context {
 
     int parse_depth;
     std::vector<int> rule_depth; // index: rule child id
+
+    common_peg_incremental * incremental = nullptr; // set by parse_incremental()
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
         : flags(flags), parse_depth(0) {}
@@ -228,6 +273,13 @@ struct common_peg_parse_context {
     bool is_lenient() const { return flags & COMMON_PEG_PARSE_FLAG_LENIENT; }
     bool is_debug() const { return flags & COMMON_PEG_PARSE_FLAG_DEBUG; }
     bool is_complete() const { return flags & COMMON_PEG_PARSE_FLAG_COMPLETE; }
+
+    // Every parser must call this when more input could change what it returns
+    void hit_end() {
+        if (incremental) {
+            incremental->n_end_hits++;
+        }
+    }
 };
 
 class common_peg_arena;
@@ -397,6 +449,15 @@ class common_peg_arena {
 
     common_peg_parse_result parse(common_peg_parse_context & ctx, size_t start = 0) const;
     common_peg_parse_result parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const;
+
+    // Same result as parse(ctx), resuming from what the previous calls left in inc. Between calls with the same ctx and
+    // inc, the input may only be appended to. The context must be lenient and not complete.
+    common_peg_parse_result parse_incremental(common_peg_parse_context & ctx, common_peg_incremental & inc) const;
+
+    // True when the last parse_incremental() would now return the same tree, except that the nodes on its open end reach
+    // up to end. This is the case when a single scan had run into the end of the input, and does so again.
+    // When false, call parse_incremental().
+    bool extend_incremental(common_peg_parse_context & ctx, common_peg_incremental & inc, size_t & end) const;
 
     void resolve_refs();
 

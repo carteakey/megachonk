@@ -463,6 +463,119 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 }
 
+common_chat_peg_open_text common_chat_peg_mapper::open_text(const common_peg_ast_arena &    arena,
+                                                            const common_peg_parse_result & parse_result) const {
+    using builder = common_chat_peg_builder;
+
+    if (!parse_result.need_more_input()) {
+        return {};
+    }
+
+    common_chat_peg_open_text open;
+
+    bool in_tool   = false; // below a tag of a tool call
+    bool only_text = true;  // the tagged node maps nothing but its own text
+
+    std::string_view text;
+
+    // Follow the partial nodes, they are the only ones that grow
+    const auto * nodes = &parse_result.nodes;
+    while (!nodes->empty()) {
+        const auto & node = arena.get(nodes->back());
+
+        if (open.kind != common_chat_peg_open_text::NONE && nodes->size() != 1) {
+            only_text = false;
+        }
+        if (!node.is_partial) {
+            only_text = only_text && open.kind == common_chat_peg_open_text::NONE;
+            break;
+        }
+        if (node.end != parse_result.end) {
+            return {};
+        }
+
+        auto kind = common_chat_peg_open_text::NONE;
+        if (node.tag == builder::REASONING) {
+            kind = common_chat_peg_open_text::REASONING;
+        } else if (node.tag == builder::CONTENT) {
+            kind = common_chat_peg_open_text::CONTENT;
+        } else if (node.tag == builder::TOOL_ARG_STRING_VALUE) {
+            kind = common_chat_peg_open_text::TOOL_ARG_STRING;
+        } else if (node.tag == builder::TOOL_ARGS && !node.text.empty() && node.text.front() == '{') {
+            kind = common_chat_peg_open_text::TOOL_ARGS;
+        } else if (node.tag == builder::TOOL || node.tag == builder::TOOL_ARGS || node.tag == builder::TOOL_ARG) {
+            if (node.tag == builder::TOOL_ARGS && node.text.empty()) {
+                return {};
+            }
+            in_tool = true;
+        } else if (!node.tag.empty() && node.tag != builder::REASONING_BLOCK) {
+            return {};
+        }
+
+        if (kind != common_chat_peg_open_text::NONE) {
+            if (open.kind != common_chat_peg_open_text::NONE) {
+                return {};
+            }
+            open = { kind, node.start, node.end };
+            text = node.text;
+        } else if (open.kind != common_chat_peg_open_text::NONE && !node.tag.empty()) {
+            return {};
+        }
+        nodes = &node.children;
+    }
+
+    const bool args_open = current_tool && !pending_tool_call.has_value() && !result.tool_calls.empty() &&
+                           current_tool == &result.tool_calls.back() && !current_tool->name.empty();
+
+    bool ok = false;
+    switch (open.kind) {
+        case common_chat_peg_open_text::NONE:
+            break;
+        case common_chat_peg_open_text::REASONING:
+            // reasoning is dropped while it is only whitespace
+            ok = only_text && !in_tool && !result.reasoning_content.empty();
+            break;
+        case common_chat_peg_open_text::CONTENT:
+            ok = only_text && !in_tool;
+            break;
+        case common_chat_peg_open_text::TOOL_ARGS:
+            // the JSON is taken over as it is, unless something below it was mapped as well
+            ok = args_open && result.tool_calls.back().arguments == trim_trailing_space(text);
+            break;
+        case common_chat_peg_open_text::TOOL_ARG_STRING:
+            // the opening quote comes with the first text
+            ok = only_text && args_open && !text.empty();
+            break;
+    }
+    return ok ? open : common_chat_peg_open_text();
+}
+
+common_chat_msg_diff common_chat_peg_open_text::extend(std::string_view input, size_t new_end, const common_chat_msg & msg) {
+    common_chat_msg_diff diff;
+
+    const auto added = input.substr(end, new_end - end);
+    switch (kind) {
+        case NONE:
+            GGML_ABORT("no open text");
+        case REASONING:
+            diff.reasoning_content_delta = added;
+            break;
+        case CONTENT:
+            diff.content_delta = added;
+            break;
+        case TOOL_ARGS:
+            diff.tool_call_index           = msg.tool_calls.size() - 1;
+            diff.tool_call_delta.arguments = trim_trailing_space(input.substr(start, new_end - start)).substr(msg.tool_calls.back().arguments.size());
+            break;
+        case TOOL_ARG_STRING:
+            diff.tool_call_index           = msg.tool_calls.size() - 1;
+            diff.tool_call_delta.arguments = escape_json_string_inner(std::string(added));
+            break;
+    }
+    end = new_end;
+    return diff;
+}
+
 common_peg_parser common_chat_peg_builder::standard_constructed_tools(
     const std::map<std::string, std::string> & markers,
     const ordered_json &                       tools,

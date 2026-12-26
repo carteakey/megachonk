@@ -1,7 +1,16 @@
+#define CHONK_PP_PROXY
 #include "llama-model.h"
+#include "chonk/chonk-runtime.h"
+#include "ggml-chonk-pp.h"
+#include "ggml-chonk-lmhead.h"
 
 #include "llama-arch.h"
+#include "chonk/chonk-ext.h"
+#include "chonk/expert-store.h"
+#include "chonk/loop-carry.h"
+#include "chonk/sampler-chain.h"
 #include "llama-ext.h"
+#include "llama-sampler.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -21,6 +30,7 @@
 
 #include "llama.h"
 #include "models/models.h"
+#include "chonk/dfly21.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -34,6 +44,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -228,6 +239,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
             return new llama_model_mistral4(params);
@@ -331,6 +343,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hy_v4(params);
         case LLM_ARCH_HY_V4_FLASH:
             return new llama_model_hy_v4_flash(params);
+        case LLM_ARCH_HY_V4_FLASH_DFLY:
+            return new llama_model_hy_v4_flash_dfly(params);
         case LLM_ARCH_SMOLLM3:
             return new llama_model_smollm3(params);
         case LLM_ARCH_OPENAI_MOE:
@@ -808,7 +822,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     return {{key_dim * (hparams.ssm_d_conv - 1), 2}, {value_dim * (hparams.ssm_d_conv - 1), 1}};
                 }
             } else {
-                const int64_t head_ratio = n_v_heads / n_k_heads;
+                const uint32_t head_ratio = uint32_t(n_v_heads / n_k_heads);
                 if (std::regex_match(tensor_name, pattern_qkv_gate_weight)) {
                     GGML_ASSERT(tensor->ne[axis] == 2*key_dim + 2*value_dim);
                     return {{key_dim, 2 + 2*head_ratio}};
@@ -1475,7 +1489,15 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        if (host_copy_bytes > 0) {
+            ctxs_bufs.clear();
+            chonk::host_copy_sub_bytes(host_copy_bytes);
+            host_copy_bytes = 0;
+        }
+    }
+
+    size_t host_copy_bytes = 0;
 
     uint64_t n_elements = 0;
 
@@ -1579,6 +1601,7 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    chonk_turbo_apply(); // before the loader and the graph builders read the flags
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1863,7 +1886,7 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
-    if (getenv("LLAMA_MOE_AMAX_SKIP") != nullptr) {
+    if (chonk_env_flag_default_off("LLAMA_MOE_AMAX_SKIP")) {
         LLAMA_LOG_WARN("LLAMA_MOE_AMAX_SKIP is set - the MoE amax rescaling is disabled\n");
 
         if (llm_arch_mmid_down_bf16(arch)) {
@@ -1884,7 +1907,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
-    const int n_layer_all = hparams.n_layer_all;
+    // Place each set of weights once. Extra KV slots reuse the original layer and device.
+    const int n_layer_all = llama_model_n_layer_offload(this);
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
@@ -1987,13 +2011,93 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
-    pimpl->dev_layer.resize(n_layer_all);
+    pimpl->dev_layer.resize(hparams.n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // Wave 0.2: bounded whole-layer CUDA_Host copy (PR #15 @carteakey, opt-in)
+    chonk::HostCopyConfig host_copy_cfg = chonk::HostCopyConfig::from_env();
+    if (host_copy_cfg.invalid_layers) {
+        LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_PIN_LAYERS, ignoring\n", __func__);
+    }
+    if (host_copy_cfg.invalid_reserve) {
+        LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_PIN_RESERVE_MIB, ignoring\n", __func__);
+    }
+    if (host_copy_cfg.invalid_order) {
+        LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_PIN_ORDER, using front\n", __func__);
+    }
+    if (host_copy_cfg.invalid_budget) {
+        LLAMA_LOG_WARN("%s: invalid CHONK_PIN_BUDGET_GIB, using default\n", __func__);
+    }
+    ggml_backend_buffer_type_t host_copy_buft = nullptr;
+    ggml_backend_reg_t host_copy_reg = nullptr;
+    for (const auto & dev : devices) {
+        if (ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev.dev)) {
+            host_copy_buft = hbuft;
+            host_copy_reg  = ggml_backend_dev_backend_reg(dev.dev);
+            break;
+        }
+    }
+    size_t host_copy_n_dev = 1;
+#ifdef _WIN32
+    if (host_copy_reg != nullptr) {
+        host_copy_n_dev = std::max<size_t>(1, (size_t) std::count_if(devices.begin(), devices.end(),
+            [&](const auto & d) { return ggml_backend_dev_backend_reg(d.dev) == host_copy_reg; }));
+    }
+#endif
+    host_copy_cfg.load_auto     = (params.load_mode == LLAMA_LOAD_MODE_AUTO);
+    host_copy_cfg.use_mmap      = ml.use_mmap;
+    host_copy_cfg.no_host       = params.no_host;
+    host_copy_cfg.no_alloc      = ml.no_alloc;
+    host_copy_cfg.has_host_buft = (host_copy_buft != nullptr);
+
+    chonk::HostCopyPlan host_copy_plan;
+    if (host_copy_cfg.requested()) {
+        std::map<int32_t, size_t> layer_bytes_map;
+        for (const auto & [name, weight] : ml.weights_map) {
+            int32_t il = -1;
+            bool is_scale = false;
+            if (chonk::host_copy_parse_expert_layer(name.c_str(), il, is_scale)) {
+                layer_bytes_map[il] += ggml_nbytes(weight.tensor);
+            }
+        }
+        std::vector<chonk::HostCopyLayer> layers_bytes;
+        layers_bytes.reserve(layer_bytes_map.size());
+        for (const auto & [il, bytes] : layer_bytes_map) {
+            layers_bytes.push_back({ il, bytes, 1.0 });
+        }
+        size_t ram_free_unused = 0;
+        size_t ram_total = 0;
+        ggml_backend_dev_memory(cpu_dev, &ram_free_unused, &ram_total);
+        const size_t avail_bytes = llama_get_memory_available();
+        const size_t already_reg = chonk::host_copy_reg_bytes();
+        host_copy_plan = chonk::plan_host_copy(
+            host_copy_cfg, layers_bytes, avail_bytes, already_reg, ram_total, host_copy_n_dev,
+            chonk::LoopCarryConfig::from_env().budget_mib, chonk::host_copy_bytes());
+        if (host_copy_plan.windows_blocked) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_PIN_* ignored on Windows unless LLAMA_MOE_PIN_WINDOWS=1\n", __func__);
+        } else if (host_copy_plan.pin_experts_override) {
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_PIN_EXPERTS=1 takes precedence over partial host copy\n", __func__);
+        } else if (host_copy_plan.active) {
+            if (avail_bytes == 0) {
+                LLAMA_LOG_WARN("%s: partial host copy: available RAM unknown (0), keeping all layers mmap\n", __func__);
+            } else {
+                LLAMA_LOG_INFO("%s: partial host copy: selected %zu/%zu MoE layers (%.2f MiB, budget %.2f MiB, reserve %.2f MiB, order=%s)\n",
+                    __func__, host_copy_plan.order.size(), layers_bytes.size(),
+                    host_copy_plan.total_bytes / (1024.0 * 1024.0),
+                    host_copy_plan.budget_bytes / (1024.0 * 1024.0),
+                    host_copy_plan.reserve_bytes / (1024.0 * 1024.0),
+                    host_copy_cfg.order == chonk::HostCopyOrder::Back ? "back" : "front");
+            }
+        }
+    }
+    chonk::ScopedHostCopyBind host_copy_scope(
+        host_copy_plan.active ? &host_copy_plan : nullptr,
+        host_copy_plan.active ? host_copy_buft  : nullptr);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2008,7 +2112,63 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error("model has expert layers but no expert layers are used");
         }
 
-        layers.resize(n_layer_all);
+        layers.resize(hparams.n_layer_all);
+
+        const int64_t map_id = gguf_find_key(ml.metadata, "nemochonk.draft_output_vocab_map");
+        if (map_id >= 0) {
+            const int64_t map_n = gguf_get_arr_n(ml.metadata, map_id);
+            const bool allow_general = [] {
+                const char * env = getenv("LLAMA_CHONK_MEGAFUSE");
+                return env && env[0] == '1' && env[1] == '\0';
+            }();
+            if (arch != LLM_ARCH_NEMOCHONK || !ml.load_mtp || !hparams.n_layer_nextn ||
+                    vocab.n_tokens() != 262144 || gguf_get_kv_type(ml.metadata, map_id) != GGUF_TYPE_ARRAY ||
+                    gguf_get_arr_type(ml.metadata, map_id) != GGUF_TYPE_INT32 ||
+                    (allow_general ? (map_n < 1024 || map_n > (int64_t) vocab.n_tokens()) : (map_n != 32768))) {
+                throw std::runtime_error("invalid NemoChonk MTP draft output vocabulary");
+            }
+            const auto * ids = static_cast<const char *>(gguf_get_arr_data(ml.metadata, map_id));
+            draft_output_vocab_map.resize((size_t) map_n);
+            int32_t prev = -1;
+            for (int64_t i = 0; i < map_n; ++i) {
+                int32_t id;
+                memcpy(&id, ids + (size_t) i*sizeof(id), sizeof(id));
+                if (!allow_general) {
+                    if (id != (int32_t) i) {
+                        throw std::runtime_error("NemoChonk MTP requires an identity prefix map");
+                    }
+                } else {
+                    if (id < 0 || id >= (int32_t) vocab.n_tokens() || id <= prev) {
+                        throw std::runtime_error("NemoChonk MTP draft_output_vocab_map must be strictly increasing valid IDs");
+                    }
+                    prev = id;
+                }
+                draft_output_vocab_map[(size_t) i] = id;
+            }
+        }
+
+        dual_iq = chonk_db::detect(ml.metadata, ml.files.size());
+        if (dual_iq != GGML_TYPE_COUNT) {
+            chonk_db::require(arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_QWEN4EXP,
+                              "unsupported architecture");
+            chonk_db::require(!ml.use_direct_io && split_mode != LLAMA_SPLIT_MODE_TENSOR,
+                              "direct I/O and tensor parallelism unsupported");
+            const auto id = gguf_find_key(ml.metadata, (arch_name() + ".expert_count").c_str());
+            chonk_db::require(id >= 0 && gguf_get_kv_type(ml.metadata,id) == GGUF_TYPE_UINT32 &&
+                              gguf_get_val_u32(ml.metadata,id) == hparams.n_expert, "expert_count mismatch");
+        }
+
+        if (arch == LLM_ARCH_NEMOCHONK && ml.load_mtp && hparams.n_layer_nextn == 1) {
+            mtp_hot = chonk_dmtp::hot_count(std::getenv("CHONK_PARTIAL_MTP_HOT"), hparams.n_expert);
+            if (mtp_hot) {
+                if (dual_iq != GGML_TYPE_COUNT || split_mode == LLAMA_SPLIT_MODE_TENSOR ||
+                        split_mode == LLAMA_SPLIT_MODE_ROW || hparams.n_expert_groups > 1) {
+                    throw std::runtime_error("partial MTP needs an unsplit, ungrouped single-bank draft");
+                }
+                auto & k = hparams.n_expert_used_arr[hparams.n_layer()];
+                k = std::min({k, mtp_hot, 6u});
+            }
+        }
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2027,8 +2187,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+        if (!layer_reuse.empty()) {
+            // the slots that repeat a layer go before the nextn layers
+            const size_t n_trunk = n_layer_all - hparams.n_layer_nextn;
+            const auto set_slot = [&](size_t slot, size_t il) {
+                layers[slot]           = layers[il];
+                pimpl->dev_layer[slot] = pimpl->dev_layer[il];
+            };
+            for (size_t i = hparams.n_layer_nextn; i-- > 0; ) {
+                set_slot(n_trunk + layer_reuse.size() + i, n_trunk + i);
+            }
+            for (size_t i = 0; i < layer_reuse.size(); ++i) {
+                set_slot(n_trunk + i, layer_reuse[i]);
+            }
+        }
     }
 
+    if (dual_iq != GGML_TYPE_COUNT) {
+        chonk_db::require(!dual_projections.empty(), "no routed projections");
+        // Maps are read separately after init_mappings, exactly once per layer.
+        ml.n_created += int(dual_layers.size());
+    }
     ml.done_getting_tensors();
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
@@ -2049,14 +2228,51 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // simple heuristic to disable prefetch when it is (probably) not helpful
     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
     // defeating the purpose of prefetching in the first place
-    bool prefetch = true;
-    if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
-        size_t free, total;
-        ggml_backend_dev_memory(cpu_dev, &free, &total);
-        prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
+    bool prefetch = !chonk::host_copy_should_skip_full_prefetch(host_copy_plan);
+    if (prefetch && ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
+        // llama.cpp PR #35518: skip whole-file MAP_POPULATE / WILLNEED / PrefetchVirtualMemory
+        // when host-resident *exps.* tensors exist (GPU uploads still get per-tensor llama_prefetch).
+        // Default ON when host *exps.* tensors exist; set CHONK_SKIP_EXP_PREFETCH=0 to override for A/B.
+        const char * env_skip_exp = std::getenv("CHONK_SKIP_EXP_PREFETCH");
+        const bool skip_exp_prefetch = !(env_skip_exp != nullptr && std::strcmp(env_skip_exp, "0") == 0);
+        bool has_host_exps = false;
+        if (skip_exp_prefetch) {
+            for (const auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+                if (!ggml_backend_buft_is_host(ctx_key.buft)) {
+                    continue;
+                }
+                for (ggml_tensor * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != nullptr; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+                    if (std::strstr(cur->name, "exps.") != nullptr) {
+                        has_host_exps = true;
+                        break;
+                    }
+                }
+                if (has_host_exps) {
+                    break;
+                }
+            }
+        }
+        if (has_host_exps) {
+            LLAMA_LOG_INFO("%s: skipping full-file mmap prefetch (host *exps.* tensors detected; CHONK_SKIP_EXP_PREFETCH=0 to override)\n", __func__);
+            prefetch = false;
+        } else {
+            size_t free, total;
+            ggml_backend_dev_memory(cpu_dev, &free, &total);
+            prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
+        }
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    std::map<int, std::vector<int>> expanded;
+    for (auto & entry : dual_layers) {
+        const auto & layer = entry.second;
+        const auto & w = ml.require_weight(layer.name.c_str());
+        const size_t bytes = ggml_nbytes(w.tensor);
+        std::vector<uint8_t> tmp(bytes);
+        expanded[entry.first] = layer.decode(ml.load_data_range(w, 0, bytes, tmp.data()), bytes);
+        ml.size_data -= bytes;
+    }
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
@@ -2119,6 +2335,143 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                     bufs.emplace_back(buf);
                 }
+            }
+        } else if (host_copy_plan.active && !host_copy_plan.order.empty() &&
+                   !ml.no_alloc && buft == host_copy_buft && ml.use_mmap && use_mmap_buffer) {
+            std::map<int32_t, std::vector<ggml_tensor *>> layer_tensors;
+            std::vector<ggml_tensor *> ungrouped;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                int32_t il = -1;
+                bool is_scale = false;
+                if (chonk::host_copy_parse_expert_layer(ggml_get_name(t), il, is_scale) && host_copy_plan.wants_layer(il)) {
+                    layer_tensors[il].push_back(t);
+                } else {
+                    ungrouped.push_back(t);
+                }
+            }
+
+            host_copy_plan.execute_alloc([&](int32_t il, size_t) -> bool {
+                auto it = layer_tensors.find(il);
+                if (it == layer_tensors.end() || it->second.empty()) {
+                    return true;
+                }
+                auto & vec = it->second;
+                ggml_backend_buffer_t layer_buf = ggml_backend_buft_alloc_buffer_n(buft, vec.data(), (int) vec.size());
+                bool ok = (layer_buf != nullptr);
+                if (ok) {
+                    for (ggml_tensor * t : vec) {
+                        if (t->buffer == nullptr || ggml_backend_buffer_get_type(t->buffer) != buft) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) {
+                    if (layer_buf != nullptr) {
+                        ggml_backend_buffer_free(layer_buf);
+                    }
+                    for (ggml_tensor * t : vec) {
+                        t->buffer = nullptr;
+                        t->data   = nullptr;
+                    }
+                    return false;
+                }
+                const size_t buf_bytes = ggml_backend_buffer_get_size(layer_buf);
+                pimpl->host_copy_bytes += buf_bytes;
+                chonk::host_copy_add_bytes(buf_bytes);
+                bufs.emplace_back(layer_buf);
+                return true;
+            });
+
+            std::vector<ggml_tensor *> revert_tensors;
+            for (int32_t il : host_copy_plan.reverted) {
+                auto it = layer_tensors.find(il);
+                if (it != layer_tensors.end()) {
+                    for (ggml_tensor * t : it->second) {
+                        t->buffer = nullptr;
+                        t->data   = nullptr;
+                        revert_tensors.push_back(t);
+                    }
+                }
+            }
+            if (!ungrouped.empty()) {
+                bool ungrouped_ok = false;
+                if (!host_copy_plan.fallback_triggered) {
+                    ggml_backend_buffer_t ubuf = ggml_backend_buft_alloc_buffer_n(buft, ungrouped.data(), (int) ungrouped.size());
+                    ungrouped_ok = (ubuf != nullptr);
+                    if (ungrouped_ok) {
+                        for (ggml_tensor * t : ungrouped) {
+                            if (t->buffer == nullptr || ggml_backend_buffer_get_type(t->buffer) != buft) {
+                                ungrouped_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ungrouped_ok) {
+                        const size_t ubytes = ggml_backend_buffer_get_size(ubuf);
+                        pimpl->host_copy_bytes += ubytes;
+                        chonk::host_copy_add_bytes(ubytes);
+                        bufs.emplace_back(ubuf);
+                    } else if (ubuf != nullptr) {
+                        ggml_backend_buffer_free(ubuf);
+                    }
+                }
+                if (!ungrouped_ok) {
+                    for (ggml_tensor * t : ungrouped) {
+                        t->buffer = nullptr;
+                        t->data   = nullptr;
+                        revert_tensors.push_back(t);
+                    }
+                }
+            }
+
+            if (!revert_tensors.empty()) {
+                std::map<uint32_t, std::vector<std::pair<size_t, size_t>>> file_ranges;
+                size_t revert_max_size = 0;
+                for (ggml_tensor * t : revert_tensors) {
+                    const auto * w = ml.get_weight(ggml_get_name(t));
+                    if (w != nullptr) {
+                        const size_t nbytes = ggml_nbytes(t);
+                        file_ranges[w->idx].push_back({ w->offs, w->offs + nbytes });
+                        revert_max_size = std::max(revert_max_size, nbytes);
+                    }
+                }
+                ggml_backend_dev_props cpu_props;
+                ggml_backend_dev_get_props(cpu_dev, &cpu_props);
+                if (cpu_props.caps.buffer_from_host_ptr && !file_ranges.empty()) {
+                    for (auto & [idx, ranges] : file_ranges) {
+                        std::sort(ranges.begin(), ranges.end());
+                        std::vector<std::pair<size_t, size_t>> merged;
+                        for (const auto & r : ranges) {
+                            if (merged.empty() || r.first > merged.back().second) {
+                                merged.push_back(r);
+                            } else {
+                                merged.back().second = std::max(merged.back().second, r.second);
+                            }
+                        }
+                        void * addr = ml.mappings.at(idx)->addr();
+                        for (const auto & r : merged) {
+                            ggml_backend_buffer_t mbuf = ggml_backend_dev_buffer_from_host_ptr(
+                                cpu_dev, (char *) addr + r.first, r.second - r.first, revert_max_size);
+                            if (mbuf == nullptr) {
+                                throw std::runtime_error("unable to allocate fallback mmap buffer for partial host copy");
+                            }
+                            bufs.emplace_back(mbuf);
+                        }
+                    }
+                } else {
+                    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+                    ggml_backend_buffer_t cbuf = ggml_backend_buft_alloc_buffer_n(
+                        cpu_buft, revert_tensors.data(), (int) revert_tensors.size());
+                    if (cbuf == nullptr) {
+                        throw std::runtime_error("unable to allocate fallback CPU buffer for partial host copy");
+                    }
+                    bufs.emplace_back(cbuf);
+                }
+                LLAMA_LOG_WARN("%s: partial host copy: pinned %zu layers (%.2f MiB), reverted %zu layers to mmap\n",
+                    __func__, host_copy_plan.order.size(),
+                    pimpl->host_copy_bytes / (1024.0 * 1024.0),
+                    host_copy_plan.reverted.size());
             }
         } else {
             ggml_backend_buffer_t buf;
@@ -2183,6 +2536,84 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
 
+    // The dry run must expose exactly the same resident tensors to --moe-cache-fit.
+    // Compact the router columns, bias, up and down in one common expert order.
+    auto upload_partial_mtp = [&]() {
+        if (!mtp_hot) return;
+        const int il = (int) hparams.n_layer();
+        auto & l = layers.at(il);
+        const size_t total = hparams.n_expert;
+        std::vector<float> scores(total);
+        if (!ml.no_alloc) {
+            // Calibrated per-expert routing frequency when available. Plain GGUFs
+            // lack this statistic, so use router bias as a deterministic prior.
+            const auto key = gguf_find_key(ml.metadata, "nemochonk.mtp_expert_hits");
+            if (key >= 0) {
+                if (gguf_get_kv_type(ml.metadata, key) != GGUF_TYPE_ARRAY ||
+                        gguf_get_arr_type(ml.metadata, key) != GGUF_TYPE_FLOAT32 ||
+                        gguf_get_arr_n(ml.metadata, key) != total) {
+                    throw std::runtime_error("invalid nemochonk.mtp_expert_hits");
+                }
+                std::memcpy(scores.data(), gguf_get_arr_data(ml.metadata, key), total*sizeof(float));
+            } else {
+                if (l.ffn_exp_probs_b->type != GGML_TYPE_F32) throw std::runtime_error("expected F32 MTP router bias");
+                ggml_backend_tensor_get(l.ffn_exp_probs_b, scores.data(), 0, total*sizeof(float));
+                LLAMA_LOG_INFO("%s: ranking MTP experts by router bias (no hit histogram)\n", __func__);
+            }
+        }
+        auto ids = chonk_dmtp::rank_hot(scores, mtp_hot);
+        std::sort(ids.begin(), ids.end()); // preserve tie order
+        ggml_context_ptr ctx(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
+        if (!ctx) throw std::runtime_error("partial MTP context allocation failed");
+        ggml_tensor ** fields[] = {&l.ffn_gate_inp, &l.ffn_exp_probs_b, &l.ffn_up_exps, &l.ffn_down_exps};
+        ggml_tensor * packed[4];
+        const size_t saved = chonk_dmtp::saved_bytes(total, mtp_hot, l.ffn_up_exps->nb[2], l.ffn_down_exps->nb[2]);
+        for (int i = 0; i < 4; ++i) {
+            auto * src = *fields[i];
+            const int dim = i == 0 ? 1 : i == 1 ? 0 : 2;
+            if (!ggml_backend_buffer_is_host(src->buffer) || !ggml_is_contiguous(src) ||
+                    src->ne[dim] != (int64_t) total || (ggml_blck_size(src->type) > 1 && dim == 0) ||
+                    w_scales.scale.count(src) || w_scales.input_scale.count(src)) {
+                throw std::runtime_error("partial MTP requires contiguous host weights with self-contained scales");
+            }
+            int64_t ne[] = {src->ne[0], src->ne[1], src->ne[2]};
+            ne[dim] = mtp_hot;
+            packed[i] = ggml_new_tensor(ctx.get(), src->type, dim+1, ne);
+            ggml_format_name(packed[i], "%s.hot", src->name);
+        }
+        auto buft = ggml_backend_dev_buffer_type(dev_layer(il));
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(ml.no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+                            ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buffers.front()) throw std::runtime_error("partial MTP bank allocation failed");
+        ggml_backend_buffer_set_usage(buffers.front().get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int i = 0; i < 4; ++i) {
+            auto * src = *fields[i];
+            const size_t stride = ggml_nbytes(src)/total;
+            if (ml.no_alloc) packed[i]->buffer = buffers.front().get();
+            else for (size_t j = 0; j < ids.size(); ++j) {
+                ggml_backend_tensor_set(packed[i], (const char *) src->data + ids[j]*stride, j*stride, stride);
+            }
+            *fields[i] = packed[i];
+        }
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        LLAMA_LOG_INFO("%s: partial MTP %u/%zu on %s, omitted expert payload %.2f MiB\n",
+                __func__, mtp_hot, total, ggml_backend_buft_name(buft), double(saved)/(1024*1024));
+    };
+
+    auto upload_maps = [&]() {
+        upload_partial_mtp();
+        // The raw I16 mapping may disappear after load. Own an immutable I32 buffer with the model.
+        for (auto & entry : dual_layers) {
+            auto & layer = entry.second;
+            if (!layer.anchor) continue; // unused draft layer
+            chonk_db::require(layer.anchor->buffer, "missing expert buffer");
+            auto buft = ggml_backend_buffer_get_type(layer.anchor->buffer);
+            if (ggml_backend_buft_is_host(buft)) buft = ggml_backend_cpu_buffer_type();
+            pimpl->ctxs_bufs.emplace_back(layer.upload(buft, expanded.at(entry.first), ml.no_alloc));
+        }
+    };
+
     // print memory requirements per buffer type
     for (auto & [_, bufs] : pimpl->ctxs_bufs) {
         for (auto & buf: bufs) {
@@ -2192,6 +2623,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        upload_maps();
         return true;
     }
 
@@ -2210,6 +2642,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    upload_maps();
+
     if (use_mmap_buffer) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
@@ -2222,6 +2656,55 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    const char * proxy = std::getenv("CHONK_MTP_PROXY_HEAD");
+    if (proxy && !std::strcmp(proxy, "1") && arch == LLM_ARCH_NEMOCHONK && hparams.n_layer_nextn == 1 &&
+            output && output->buffer && draft_output_vocab_map.empty() && output->ne[1] == vocab.n_tokens() &&
+            output->ne[1] >= chonk_proxy::active && output->ne[0] > 0 && output->ne[0] <= 4096 &&
+            output->ne[0]%chonk_proxy::group == 0 && ggml_is_contiguous(output) &&
+            chonk_proxy::supported_type(output->type) && !w_scales.get(output) && !w_scales.get_input(output)) {
+        using namespace chonk_proxy;
+        auto buft = ggml_backend_buffer_get_type(output->buffer);
+        auto dev = ggml_backend_buft_get_device(buft);
+        if (dev && buft == ggml_backend_dev_buffer_type(dev) &&
+                !std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA")) {
+            const size_t width = output->ne[0], groups = hot*width/group;
+            ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+            if (!ctx) throw std::runtime_error("MTP proxy context allocation failed");
+            auto * packed = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, groups*(words*4+2));
+            ggml_set_name(packed, "mtp.proxy");
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (buf) {
+                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                const auto dequant = ggml_get_type_traits(output->type)->to_float;
+                std::vector<uint32_t> codes(groups*words);
+                std::vector<ggml_fp16_t> scales(groups);
+                constexpr int chunk = 256;
+                const size_t bytes = chunk*output->nb[1];
+                std::vector<uint8_t> src(bytes);
+                std::vector<float> row(width);
+                for (int i = 0; i < hot; i += chunk) {
+                    ggml_backend_tensor_get(output, src.data(), i*output->nb[1], bytes);
+                    for (int j = 0; j < chunk; ++j) {
+                        dequant(src.data()+j*output->nb[1], row.data(), width);
+                        for (size_t k = 0; k < width; k += group) {
+                            const size_t g = ((i+j)*width+k)/group;
+                            pack(row.data()+k, codes.data()+g*words, scales[g]);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(packed, codes.data(), 0, codes.size()*4);
+                ggml_backend_tensor_set(packed, scales.data(), codes.size()*4, scales.size()*2);
+                std::vector<ggml_backend_buffer_ptr> buffers;
+                buffers.emplace_back(std::move(buf));
+                pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+                mtp_proxy = packed;
+                LLAMA_LOG_INFO("%s: MTP proxy prefix %.2f MiB, %d recent slots\n", __func__, ggml_nbytes(packed)/1048576.0, recent);
+            } else {
+                LLAMA_LOG_WARN("%s: MTP proxy allocation failed, retaining normal draft head\n", __func__);
+            }
+        }
+    }
 
     return true;
 }
@@ -2572,6 +3055,66 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    // Keep the unabridged source in plain host layout, even without mmap.
+    buft_list_t host;
+    if (mtp_hot && tn.bid == int(hparams.n_layer() - layer_reuse.size()) &&
+            (tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_GATE_INP || tn.tensor == LLM_TENSOR_FFN_EXP_PROBS_B)) {
+        host.emplace_back(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), ggml_backend_cpu_buffer_type());
+        buft_list_layer = &host;
+    }
+    if (dual_iq != GGML_TYPE_COUNT && tn.suffix && !strcmp(tn.suffix, "weight")) {
+        if (tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS) {
+            chonk_db::require(!ml.get_tensor_meta(tn.str().c_str()), "merged gate/up unsupported");
+        }
+        if (tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+                tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) {
+            chonk_db::require(ne.size() == 3 && ne.begin()[2] == hparams.n_expert, "bad expert dimensions");
+            // A trunk-only Qwen4 checkpoint can declare absent optional NextN blocks.
+            if ((flags & TENSOR_NOT_REQUIRED) && uint32_t(tn.bid) >= hparams.n_layer() &&
+                    !ml.get_weight(tn.str().c_str()) &&
+                    !ml.get_weight(("blk." + std::to_string(tn.bid) + ".ffn_exp_bank_map").c_str())) {
+                return nullptr;
+            }
+            auto & layer = dual_layers[tn.bid];
+            const auto stem = LLM_TN_IMPL(tn.arch, tn.tensor, nullptr, tn.bid, tn.xid).str();
+            layer.inspect(ml.metadata, dual_iq, tn.bid, stem, ne.begin()[0], ne.begin()[1], ne.begin()[2]);
+            const bool split_stream = chonk_db::stream_enabled() && layer.hot > 0 && layer.cold > 0;
+            if (split_stream) {
+                static std::once_flag once_stream;
+                std::call_once(once_stream, [&]() {
+                    LLAMA_LOG_INFO("%s: chonk.dualbank.v1 streaming enabled (hot MXFP4 pinned on layer device, cold %s streamed via MoE cache)\n",
+                            __func__, ggml_type_name(dual_iq));
+                });
+            }
+            auto bank = [&](const char * suffix, int count, const buft_list_t * target_buft, bool ignore_overrides) -> ggml_tensor * {
+                if (!count) return nullptr;
+                const auto * saved_overrides = ml.tensor_buft_overrides;
+                if (ignore_overrides) {
+                    ml.tensor_buft_overrides = nullptr;
+                }
+                ggml_tensor * out = nullptr;
+                try {
+                    out = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list,
+                            pimpl->dev_output.buft_list, target_buft,
+                            LLM_TN_IMPL(tn.arch, tn.tensor, suffix, tn.bid, tn.xid),
+                            {ne.begin()[0], ne.begin()[1], count}, flags & ~TENSOR_NOT_REQUIRED);
+                } catch (...) {
+                    ml.tensor_buft_overrides = saved_overrides;
+                    throw;
+                }
+                ml.tensor_buft_overrides = saved_overrides;
+                return out;
+            };
+            auto mx = bank("hot.weight",  layer.hot,  buft_list_layer, split_stream);
+            auto iq = bank("cold.weight", layer.cold, split_stream ? &pimpl->cpu_buft_list : buft_list_layer, split_stream);
+            if (flags & TENSOR_SKIP) return nullptr;
+            layer.anchor = mx ? mx : iq;
+            dual_projections.emplace(layer.anchor, chonk_db::projection{&layer, mx, iq});
+            return layer.anchor;
+        }
+    }
+
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
@@ -2658,7 +3201,7 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : llama_model_n_layer_offload(this) + 1;
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -2862,7 +3405,7 @@ void llama_model::print_info() const {
         }
 
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
-                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
+                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
                 arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
                 arch == LLM_ARCH_HY_V4_FLASH) {
@@ -3096,7 +3639,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+llama_memory_i * llama_model::create_memory(const chonk::memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
@@ -3208,6 +3751,52 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                 }
             } break;
+        case LLM_ARCH_GLM_LOOP:
+            {
+                llama_kv_cache::layer_filter_cb filter_mla = nullptr;
+                if (hparams.n_layer_nextn > 0) {
+                    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        // The nextn layers are outside of the loop: dense MLA over the whole context, without a window.
+                        llama_kv_cache::layer_filter_cb filter = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                        res = new llama_kv_cache(
+                                *this,
+                                params.no_alloc,
+                                hparams,
+                                params.type_k,
+                                params.type_v,
+                                !cparams.flash_attn,
+                                cparams.offload_kqv,
+                                cparams.kv_unified,
+                                cparams.n_ctx_seq,
+                                cparams.n_seq_max,
+                                0,
+                                LLAMA_SWA_TYPE_NONE,
+                                nullptr,
+                                filter,
+                                nullptr,
+                                nullptr);
+                        break;
+                    }
+                    filter_mla = [&](uint32_t il) { return il < hparams.n_layer(); };
+                }
+                llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+                res = new llama_kv_cache_dsa_iswa(
+                        *this,
+                        params.no_alloc,
+                        params.type_k,
+                        params.type_v,
+                        !cparams.flash_attn,
+                        cparams.offload_kqv,
+                        params.swa_full,
+                        cparams.kv_unified,
+                        cparams.n_ctx_seq,
+                        cparams.n_seq_max,
+                        cparams.n_ubatch,
+                        filter_mla,
+                        filter_lid,
+                        nullptr);
+            } break;
         case LLM_ARCH_MISTRAL_LARGE4:
             {
                 // only "full" layers own an indexer, so the shared layers need no indexer cache
@@ -3263,6 +3852,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* no_alloc          */ params.no_alloc,
                     /* attn_type_k       */ params.type_k,
                     /* attn_type_v       */ params.type_v,
+                    /* idx_type_k        */ llama_kpool_type_k_idx(arch, params.type_k, params.type_k_idx, false),
+                    /* idx_n_ubatch      */ 0,
                     /* attn_v_trans      */ !cparams.flash_attn,
                     /* attn_kv_size      */ cparams.n_ctx_seq,
                     /* attn_n_swa        */ hparams.n_swa,
@@ -3438,6 +4029,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                 }
             } break;
+        case LLM_ARCH_HY_V4_FLASH_DFLY:
+            // DFly2.1 reads the target model's cached MLA latents directly (zero extra draft KV cache)
+            res = nullptr;
+            break;
         case LLM_ARCH_DFLASH:
             {
                 // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
@@ -3497,7 +4092,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK);
+                    const bool partial = mtp_hot && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+                    const bool needs_mem_idx = !partial && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_NEMOCHONK);
                     if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                         // the KDA layers stay recurrent
@@ -3534,7 +4130,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
-                        if (needs_mem_idx && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        if ((needs_mem_idx || partial) && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
@@ -3565,11 +4161,34 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        const char * env_compact = getenv("CHONK_QSA_COMPACT");
+                        bool compact = env_compact != nullptr && atoi(env_compact) != 0 && filter_idx != nullptr;
+                        if (compact) {
+                            const char * reason = llama_kpool_compact_reject({ arch, hparams.indexer_kpool, cparams.n_seq_max,
+                                    params.type_k_idx, params.image_input });
+                            if (reason) {
+                                LLAMA_LOG_WARN("%s: CHONK_QSA_COMPACT=1 ignored, using the legacy index layout: %s\n", __func__, reason);
+                                compact = false;
+                            }
+                        }
+
+                        const ggml_type type_k_idx = llama_kpool_type_k_idx(arch, params.type_k, params.type_k_idx, compact);
+                        if (filter_idx) {
+                            if (arch != LLM_ARCH_QWEN4EXP && params.type_k_idx != GGML_TYPE_COUNT) {
+                                LLAMA_LOG_WARN("%s: --cache-type-k-idx applies to qwen4exp only, the indexer follows type_k\n", __func__);
+                            }
+                            LLAMA_LOG_INFO("%s: indexer keys: type_k_idx = %s (type_k = %s, %s), %s layout\n", __func__,
+                                    ggml_type_name(type_k_idx), ggml_type_name(params.type_k),
+                                    params.type_k_idx == GGML_TYPE_COUNT ? "auto" : "requested", compact ? "compact" : "legacy");
+                        }
+
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
+                            /* idx_type_k        */ type_k_idx,
+                            /* idx_n_ubatch      */ compact ? cparams.n_ubatch : 0,
                             /* attn_v_trans      */ !cparams.flash_attn,
                             /* attn_kv_size      */ cparams.n_ctx_seq,
                             /* attn_n_swa        */ hparams.n_swa,
@@ -3586,15 +4205,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx));
                     } else {
+                        // Leave room for a complete incoming batch and speculative rollback.
+                        const uint32_t ring = mtp_hot <= 64 ? 8192u : 16384u;
+                        const bool bounded = partial && cparams.n_seq_max == 1 &&
+                                cparams.n_ctx_seq > ring && cparams.n_batch + 8 < ring;
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
+                            /* attn_kv_size      */ bounded ? ring : cparams.n_ctx_seq,
+                            /* attn_n_swa        */ bounded ? ring - cparams.n_batch - 8 : hparams.n_swa,
+                            /* attn_swa_type     */ bounded ? LLAMA_SWA_TYPE_STANDARD : hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
                             /* recurrent_type_v  */ GGML_TYPE_F32,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
@@ -3709,11 +4332,121 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     return res;
 }
 
+static llama_sampler * llama_attach_argmax_chain(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * pre = nullptr) {
+    auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (pre) {
+        llama_sampler_chain_add(chain, llama_sampler_clone(pre));
+    }
+    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+    auto * state = static_cast<chonk::sampler_chain *>(chain->ctx);
+    // set_sampler can succeed even if an individual op failed the backend probe; the backend part of a
+    // chain is a prefix, so a backend greedy means the whole chain runs on the backend
+    if (!llama_set_sampler(ctx, seq_id, chain) || !state->samplers.back().is_backend) {
+        llama_set_sampler(ctx, seq_id, nullptr);
+        llama_sampler_free(chain);
+        return nullptr;
+    }
+    state->draft_token_only = true;
+    return chain;
+}
+
+llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id) {
+    const auto * model = llama_get_model(ctx);
+    if (model->arch != LLM_ARCH_NEMOCHONK || !model->hparams.n_layer_nextn ||
+            ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+    return llama_attach_argmax_chain(ctx, seq_id);
+}
+
+llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias) {
+    const auto * model = llama_get_model(ctx);
+    // a reduced draft vocab would need llama_draft_to_target(); the target always has the full vocab
+    if (!model->draft_output_vocab_map.empty() ||
+            ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+    auto * chain = llama_attach_argmax_chain(ctx, seq_id, logit_bias);
+    if (chain && !logit_bias) {
+        static_cast<chonk::sampler_chain *>(chain->ctx)->target_head_only = true;
+    }
+    return chain;
+}
+
+llama_token llama_draft_to_target(const llama_model * model, llama_token row) {
+    const auto & map = model->draft_output_vocab_map;
+    GGML_ASSERT(row >= 0 && (size_t) row < (map.empty() ? model->vocab.n_tokens() : map.size()));
+    return map.empty() ? row : map[row];
+}
+
+static bool draft_token_only(const llm_graph_params & params) {
+    // Unified KV allows sparse sequence IDs. Check every owner of every output,
+    // just like needs_raw_logits(), before producing a compact logits tensor.
+    if (params.samplers.empty()) {
+        return false;
+    }
+    const auto & batch = params.ubatch;
+    for (uint32_t i = 0; i < batch.n_tokens; ++i) {
+        if (!batch.output[i]) {
+            continue;
+        }
+        for (int32_t j = 0; j < batch.n_seq_id[i]; ++j) {
+            if (!params.samplers.count(batch.seq_id[i][j])) {
+                return false;
+            }
+        }
+    }
+    for (const auto & entry : params.samplers) {
+        auto * chain = llama_sampler_chain_get(entry.second, -1);
+        if (!chain || !static_cast<const chonk::sampler_chain *>(chain->ctx)->draft_token_only) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
+    if (params.sweep_streams) {
+        return llm->res->get_gf();
+    }
+
+    // Only the private, unbiased target argmax chain consumes these logits.
+    // This covers the ordinary NemoChonk head and other bare output matmuls.
+    if (chonk_head::enabled() && params.gtype != LLM_GRAPH_TYPE_DECODER_MTP &&
+            params.gtype != LLM_GRAPH_TYPE_ENCODER && !params.cparams.embeddings &&
+            params.ubatch.n_tokens <= 4 && params.loras && params.loras->empty() &&
+            params.samplers.size() == 1 && draft_token_only(params) &&
+            static_cast<const chonk::sampler_chain *>(params.samplers.begin()->second->ctx)->target_head_only &&
+            llama_sampler_chain_n(params.samplers.begin()->second) == 1) {
+        const float softcap = arch == LLM_ARCH_GEMMA4 ? hparams.f_final_logit_softcapping : 0;
+        auto * head = chonk_head::raw_head(llm->res->t_logits, softcap);
+        if (chonk_head::eligible(head) && head->src[0] == output && head->ne[0] == vocab.n_tokens()) {
+            head->op_params[chonk_head::slot] = chonk_head::tag;
+            std::memcpy(head->op_params + chonk_head::slot-1, &softcap, sizeof(softcap));
+        }
+    }
+
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+
+    if (llm->res->t_logits && llm->res->t_logits->ne[0] < (int64_t) vocab.n_tokens() && !draft_token_only(params)) {
+        // Reserve, CPU sampling and top-k retain the public full-vocab logits layout (also covers runtime LLAMA_DRAFT_HEAD_ROWS).
+        auto * logits = llm->res->t_logits;
+        const bool is_identity_prefix = draft_output_vocab_map.empty() ||
+            draft_output_vocab_map.back() == (llama_token) (draft_output_vocab_map.size() - 1);
+        if (is_identity_prefix) {
+            const int64_t missing = (int64_t) vocab.n_tokens() - logits->ne[0];
+            if (missing > 0) {
+                auto * tail = ggml_new_tensor_2d(llm->ctx0, GGML_TYPE_F32, missing, logits->ne[1]);
+                llm->res->t_logits = ggml_concat(llm->ctx0, logits, ggml_fill(llm->ctx0, tail, -INFINITY), 0);
+            }
+        } else {
+            // Non-identity map requires GPU argmax token_only path (t2d mapping)
+            GGML_ABORT("non-identity draft_output_vocab_map requires LLAMA_DRAFT_GPU_ARGMAX=1 (draft_token_only)");
+        }
+    }
 
     // add the LM head (if the context outputs logits)
     llm->build_logits();
@@ -3791,6 +4524,10 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+uint32_t llama_model_n_layer_offload(const llama_model * model) {
+    return model->hparams.n_layer_all - model->layer_reuse.size();
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
@@ -3947,6 +4684,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_POCKETTTS:
@@ -3964,6 +4702,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return LLAMA_ROPE_TYPE_NORM;
         // HY_V4_FLASH keeps the interleaved rope rows and reorders them in the graph for M-RoPE (see src/models/hy-v4-flash.cpp)
         case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_HY_V4_FLASH_DFLY:
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2
@@ -4222,8 +4961,9 @@ bool llama_model_has_encoder(const llama_model * model) {
 
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
-        case LLM_ARCH_T5ENCODER: return false;
-        default:                 return true;
+        case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_HY_V4_FLASH_DFLY: return false;
+        default:                        return true;
     }
 }
 
@@ -4285,6 +5025,10 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
 
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
+    if (!draft_output_vocab_map.empty() && tn.tensor == LLM_TENSOR_OUTPUT &&
+            tn.suffix && strcmp(tn.suffix, "weight") == 0) {
+        return create_tensor(*ml, tn, { hparams.n_embd, (int64_t) draft_output_vocab_map.size() }, flags);
+    }
     return create_tensor(*ml, tn, ne, flags);
 }
 
@@ -4352,7 +5096,7 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
         if (ml.get_weight(tn(trunk_probe, "weight", 0).str().c_str()) == nullptr) {
             trunk = TENSOR_NOT_REQUIRED;
         }
-        if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) == nullptr) {
+        if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", int(hparams.n_layer() - layer_reuse.size())).str().c_str()) == nullptr) {
             mtp = TENSOR_NOT_REQUIRED;
         }
     }
@@ -4406,6 +5150,60 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     } else {
         GGML_ABORT("unsupported tensor type for dequantization: %s", ggml_type_name(tensor->type));
     }
+}
+
+void llama_model_base::split_mla_kv_b_f16(ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv) {
+    const int64_t rank   = hparams.n_lora_kv;
+    const int64_t n_k    = hparams.n_embd_head_k_mla() - hparams.n_rot();
+    const int64_t n_v    = hparams.n_embd_head_v_mla();
+    const int64_t n_head = hparams.n_head();
+
+    const ggml_type_traits * traits = ggml_get_type_traits(fused->type);
+    if (fused->type != GGML_TYPE_F32 && fused->type != GGML_TYPE_F16 && fused->type != GGML_TYPE_BF16 &&
+            (!ggml_is_quantized(fused->type) || traits->to_float == nullptr)) {
+        throw std::runtime_error(format("unsupported MLA projection type %s for %s", ggml_type_name(fused->type), fused->name));
+    }
+
+    ggml_context_ptr ctx { ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }) };
+    wk = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, n_k, rank, n_head);
+    wv = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, rank, n_v, n_head);
+    ggml_format_name(wk, "%s.K", fused->name);
+    ggml_format_name(wv, "%s.V", fused->name);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(fused->buffer);
+    ggml_backend_buffer_ptr buf { no_alloc()
+            ? ggml_backend_buft_alloc_buffer(buft, 0)
+            : ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error(format("failed to allocate MLA projections for %s", fused->name));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (no_alloc()) {
+        wk->buffer = wv->buffer = buf.get();
+    } else {
+        std::vector<float> head((size_t) ((n_k + n_v) * rank));
+        std::vector<float> key_f32((size_t) (n_k * rank));
+        std::vector<ggml_fp16_t> key_f16((size_t) (n_k * rank));
+        std::vector<ggml_fp16_t> val_f16((size_t) (n_v * rank));
+
+        for (int64_t h = 0; h < n_head; ++h) {
+            llama_tensor_rows_to_f32(fused, h * (n_k + n_v), n_k + n_v, head.data());
+            for (int64_t k = 0; k < n_k; ++k) {
+                for (int64_t j = 0; j < rank; ++j) {
+                    key_f32[(size_t) (j * n_k + k)] = head[(size_t) (k * rank + j)];
+                }
+            }
+            ggml_fp32_to_fp16_row(key_f32.data(), key_f16.data(), n_k * rank);
+            ggml_fp32_to_fp16_row(head.data() + n_k * rank, val_f16.data(), n_v * rank);
+            ggml_backend_tensor_set(wk, key_f16.data(), (size_t) h * wk->nb[2], wk->nb[2]);
+            ggml_backend_tensor_set(wv, val_f16.data(), (size_t) h * wv->nb[2], wv->nb[2]);
+        }
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
 }
 
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {

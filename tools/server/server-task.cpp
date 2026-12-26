@@ -157,17 +157,26 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_message_id("msg_" + random_string()) {
 }
 
-common_chat_msg task_result_state::update_chat_msg(
+const common_chat_msg & task_result_state::update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
-    auto msg_prv_copy = chat_msg;
-    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    const auto & new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
     if (!new_msg.empty()) {
-        new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
-        chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+        std::vector<common_chat_msg_diff> all_diffs;
+        if (const auto & appended = chat_session.appended()) {
+            // chat_msg only differs from the previous message of the session by the tool call ids
+            chat_msg.append(*appended);
+            if (!appended->reasoning_content_delta.empty() || !appended->content_delta.empty() || !appended->tool_call_delta.arguments.empty()) {
+                all_diffs.push_back(*appended);
+            }
+        } else {
+            const auto msg_prv = std::move(chat_msg);
+            chat_msg = new_msg;
+            chat_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv, chat_msg);
+        }
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);

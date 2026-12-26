@@ -25,6 +25,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_CONTROL,
     SERVER_TASK_TYPE_NEXT_RESPONSE,
     SERVER_TASK_TYPE_METRICS,
+    SERVER_TASK_TYPE_CHONK_STATS,
     SERVER_TASK_TYPE_SLOT_GET,
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
@@ -162,7 +163,7 @@ struct task_result_state {
     task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
-    common_chat_msg update_chat_msg(
+    const common_chat_msg & update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
@@ -620,6 +621,13 @@ struct server_task_result_error : server_task_result {
     }
 
     virtual json to_json() override;
+};
+
+// used by /chonk_stats API
+struct server_task_result_chonk_stats : server_task_result {
+    json data;
+
+    virtual json to_json() override { return data; }
 };
 
 // used by /metrics API

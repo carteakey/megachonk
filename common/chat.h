@@ -13,6 +13,8 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -87,6 +89,8 @@ struct common_chat_template {
     }
 };
 
+struct common_chat_msg_diff;
+
 struct common_chat_msg {
     std::string                               role;
     std::string                               content;
@@ -129,6 +133,9 @@ struct common_chat_msg {
             tool_calls[i].id = ids_cache[i];
         }
     }
+
+    // Append the text of a diff that starts no new tool call
+    void append(const common_chat_msg_diff & diff);
 
     bool operator==(const common_chat_msg & other) const {
         return role == other.role && content == other.content && content_parts == other.content_parts &&
@@ -431,10 +438,31 @@ struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
 
+    bool incremental = true; // reuse the work of the previous feed(), the results are the same without
+
     std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
 
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
+};
+
+struct common_chat_stream;
+
+// Parse state between two feed() calls. A copy starts out empty, the state is rebuilt from the input when needed
+struct common_chat_stream_ptr {
+    std::shared_ptr<common_chat_stream> ptr;
+
+    common_chat_stream_ptr() = default;
+    common_chat_stream_ptr(const common_chat_stream_ptr & /* other */) {}
+    common_chat_stream_ptr(common_chat_stream_ptr && other) noexcept = default;
+
+    common_chat_stream_ptr & operator=(const common_chat_stream_ptr & other) {
+        if (this != &other) {
+            ptr.reset();
+        }
+        return *this;
+    }
+    common_chat_stream_ptr & operator=(common_chat_stream_ptr && other) noexcept = default;
 };
 
 class common_chat_session {
@@ -445,6 +473,9 @@ class common_chat_session {
                         const llama_vocab *                  vocab,
                         const common_chat_templates_inputs & inputs,
                         const common_chat_session_params &   params = {});
+
+    // parses with this parser, without a template
+    common_chat_session(common_chat_format format, common_peg_arena parser, bool incremental = true);
 
     const common_chat_prompt & prompt() const { return prompt_parts; }
     common_chat_format       format()   const { return parser_params.format; }
@@ -468,7 +499,12 @@ class common_chat_session {
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
+    // Set when all that the last feed() did to msg() was to append this, possibly nothing. Saves comparing the messages
+    const std::optional<common_chat_msg_diff> & appended() const { return last_append; }
+
   private:
+    bool feed_incremental(const common_chat_input & chunk);
+
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
     bool                                grammar_lazy = false;
@@ -486,6 +522,10 @@ class common_chat_session {
     common_chat_msg            result;
     bool                       templated = false;
     bool                       finished  = false;
+
+    bool                                incremental = true;
+    common_chat_stream_ptr              stream;
+    std::optional<common_chat_msg_diff> last_append;
 };
 
 // used by arg and server

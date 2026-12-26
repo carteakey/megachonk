@@ -1,6 +1,10 @@
 #include "ops.h"
+#include "chonk/ops.h"
 
 #include "ggml-cpu.h"
+#include "ggml-chonk-route-swap.h"
+#include "ggml-chonk-psr.h"
+#include "ggml-chonk-coprune.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
@@ -7505,7 +7509,7 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
 
         GGML_ASSERT(gemm_output + patch_n * c_out <= (float*)tmp + params->wsize);
 
-        // GEMM: patches[patch_n, knl_n] × kernel[knl_n, c_out] = output[patch_n, c_out]
+        // GEMM: patches[patch_n, knl_n] x kernel[knl_n, c_out] = output[patch_n, c_out]
         ggml_call_mul_mat(kernel_type, GGML_TYPE_F32, params, patch_n, c_out, knl_n, tmp, knl_data, gemm_output);
 
         ggml_barrier(params->threadpool);
@@ -9285,12 +9289,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         }
 
         // Per-thread scratch layout:
-        // Q_q:    Q_TILE_SZ * DK (converted Q tile — F32 for GEMM, KV type for scalar)
+        // Q_q:    Q_TILE_SZ * DK (converted Q tile - F32 for GEMM, KV type for scalar)
         // KQ:     Q_TILE_SZ * KV_TILE_SZ (attention scores in float)
         // mask:   Q_TILE_SZ * KV_TILE_SZ (mask in float)
         // VKQ32:  Q_TILE_SZ * DV (FP32 output accumulator)
         // V32:    KV_TILE_SZ * DV (F32 buffer for V tile)
-        // K_f32:  KV_TILE_SZ * DK (F32 buffer for K tile — GEMM path)
+        // K_f32:  KV_TILE_SZ * DK (F32 buffer for K tile - GEMM path)
         // k_tmp:  DK (temporary F32 row for dequantizing K)
         float * base  = (float *) params->wdata + ith*(Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + KV_TILE_SZ*DK + DK + CACHE_LINE_SIZE_F32);
 
@@ -11243,7 +11247,7 @@ static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params 
     const int nth = params->nth;
 
     const int64_t k = ne10;   // number of RHS columns
-    const int64_t n = ne11;   // A is n×n
+    const int64_t n = ne11;   // A is nxn
     const int64_t nr = ne02 * ne03 * k; // we're parallelizing on columns here, so seq x token x column will be the unit
 
     // chunks per thread
@@ -11582,6 +11586,113 @@ void ggml_compute_forward_gated_delta_net(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// ggml_compute_forward_gated_delta_product
+// scalar reference of ggml_gated_delta_product: per (head, seq) one [S_k, S_v] state, stored with rows of S_k
+// contiguous (s[j*S_k + i] = S[i][j]). Per token: one decay, R delta updates, one read after the last update.
+template <typename T>
+static void ggml_compute_forward_gated_delta_product_t(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src_q     = dst->src[0];
+    const ggml_tensor * src_k     = dst->src[1];
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_g     = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_k      = src_q->ne[0];
+    const int64_t H        = src_q->ne[1];
+    const int64_t n_tokens = src_q->ne[2];
+    const int64_t n_seqs   = src_q->ne[3];
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t R        = ggml_chonk_gdp_r(dst);
+    GGML_ASSERT(R == src_v->ne[2]);
+
+    // per thread: the state, the delta and the converted k/q row
+    const int64_t per_thread = S_k*S_v + S_v + S_k;
+    GGML_ASSERT(params->wsize >= (params->nth*per_thread + CACHE_LINE_SIZE_F32)*sizeof(float));
+    float * s     = (float *) params->wdata + params->ith*per_thread + CACHE_LINE_SIZE_F32;
+    float * delta = s + S_k*S_v;
+    float * row   = delta + S_v;
+
+    float * out_base   = (float *) dst->data;
+    float * state_base = out_base + S_v*H*n_tokens*n_seqs;
+
+    const float scale = 1.0f/sqrtf((float) S_k);
+
+    const int64_t nr  = H*n_seqs;
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t h = ir % H;
+        const int64_t b = ir / H;
+
+        for (int64_t j = 0; j < S_v; ++j) {
+            const char * s_in = (const char *) src_state->data + b*src_state->nb[3] + h*src_state->nb[2] + j*src_state->nb[1];
+            memcpy(s + j*S_k, s_in, S_k*sizeof(float));
+        }
+
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float g_t = *(const float *) ((const char *) src_g->data + b*src_g->nb[3] + t*src_g->nb[2] + h*src_g->nb[1]);
+            ggml_vec_scale_f32(S_k*S_v, s, expf(g_t));
+
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t i = R*t + r;
+                const T * k_i = (const T *) ((const char *) src_k->data + b*src_k->nb[3] + i*src_k->nb[2] + h*src_k->nb[1]);
+                // the update stride nb[2] and the token stride nb[3] of v stay separate
+                const T * v_i = (const T *) ((const char *) src_v->data + (t + n_tokens*b)*src_v->nb[3] + r*src_v->nb[2] + h*src_v->nb[1]);
+                const float beta_i = *(const float *) ((const char *) src_beta->data + b*src_beta->nb[3] + i*src_beta->nb[2] + h*src_beta->nb[1]);
+
+                for (int64_t c = 0; c < S_k; ++c) {
+                    row[c] = type_conversion_table<T>::to_f32(k_i[c]);
+                }
+                // e = beta * (v - S^T k), then S += k e^T
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float sum = 0.0f;
+                    ggml_vec_dot_f32(S_k, &sum, 0, s + j*S_k, 0, row, 0, 1);
+                    delta[j] = beta_i*(type_conversion_table<T>::to_f32(v_i[j]) - sum);
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    ggml_vec_mad_f32(S_k, s + j*S_k, row, delta[j]);
+                }
+            }
+
+            const T * q_t = (const T *) ((const char *) src_q->data + b*src_q->nb[3] + t*src_q->nb[2] + h*src_q->nb[1]);
+            for (int64_t c = 0; c < S_k; ++c) {
+                row[c] = type_conversion_table<T>::to_f32(q_t[c]);
+            }
+            float * out_t = out_base + ((b*n_tokens + t)*H + h)*S_v;
+            for (int64_t j = 0; j < S_v; ++j) {
+                float sum = 0.0f;
+                ggml_vec_dot_f32(S_k, &sum, 0, s + j*S_k, 0, row, 0, 1);
+                out_t[j] = sum*scale;
+            }
+
+            const int64_t slot = n_tokens - 1 - t;
+            if (slot < ggml_get_op_params_i32(dst, 1)) {
+                memcpy(state_base + (slot*nr + ir)*S_k*S_v, s, S_k*S_v*sizeof(float));
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_gated_delta_product(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            ggml_compute_forward_gated_delta_product_t<float>(params, dst);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_compute_forward_gated_delta_product_t<ggml_bf16_t>(params, dst);
+            break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
@@ -12458,6 +12569,80 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// The host reference of the CUDA kernel, see ggml-chonk-route-swap.h. One thread: the state is folded in token order.
+static void ggml_compute_forward_moe_route_swap(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(chonk_swap::op_valid(dst));
+    if (params->ith != 0) {
+        return;
+    }
+    const chonk_swap::op_args args = chonk_swap::get_args(dst);
+    const int n_expert = (int) dst->src[1]->ne[0];
+    chonk_swap::route_rows(args.r, args.budget, args.alpha, n_expert, (int) dst->ne[1],
+            (const int32_t *) dst->src[0]->data, (const float *) dst->src[1]->data, (const float *) dst->src[2]->data,
+            (const int32_t *) dst->src[3]->data + (int64_t) args.il*n_expert,
+            (int32_t *) dst->src[4]->data + (int64_t) args.il*chonk_swap::n_state, (int32_t *) dst->data);
+}
+
+static void ggml_compute_forward_moe_psr(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(chonk_psr::op_valid(dst));
+    if (params->ith != 0) {
+        return;
+    }
+    const chonk_psr::op_args args = chonk_psr::get_args(dst);
+    const int32_t n_expert = (int32_t) dst->src[1]->ne[0];
+    chonk_psr::route_rows(args.cfg, args.k, n_expert, (int32_t) dst->ne[1],
+            (const int32_t *) dst->src[0]->data, (const float *) dst->src[1]->data,
+            (const int32_t *) dst->src[2]->data + (int64_t) args.il * n_expert,
+            (int32_t *) dst->src[3]->data + (int64_t) args.il * chonk_psr::n_state,
+            (int32_t *) dst->data, dst->src[4] ? (const float *) dst->src[4]->data : nullptr);
+}
+
+static void ggml_compute_forward_moe_psr_scale(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(chonk_psr::scale_op_valid(dst));
+    if (params->ith != 0) {
+        return;
+    }
+    chonk_psr::scale_weights((int32_t) dst->ne[1], (int32_t) dst->ne[2],
+            (const float *) dst->src[0]->data, (const int32_t *) dst->src[1]->data,
+            (float *) dst->data);
+}
+
+static void ggml_compute_forward_moe_coprune(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(chonk_coprune::op_valid(dst));
+    if (params->ith != 0) {
+        return;
+    }
+    const chonk_coprune::op_args args = chonk_coprune::get_args(dst);
+    const int32_t n_expert = (int32_t) dst->src[1]->ne[0];
+    const int32_t n_tokens = (int32_t) dst->ne[1];
+    chonk_coprune::coprune_rows(args.cfg, args.k, n_expert, n_tokens, args.c_cold, args.lambda,
+            (const int32_t *) dst->src[0]->data,
+            (const float *) dst->src[1]->data,
+            (const int32_t *) dst->src[2]->data + (int64_t) args.il * n_expert,
+            (int32_t *) dst->src[3]->data + (int64_t) args.il * chonk_coprune::n_state,
+            (int32_t *) dst->data, dst->src[4] ? (const float *) dst->src[4]->data : nullptr);
+}
+
+static void ggml_compute_forward_moe_coprune_scale(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(chonk_coprune::scale_op_valid(dst));
+    if (params->ith != 0) {
+        return;
+    }
+    chonk_coprune::scale_weights((int32_t) dst->ne[1], (int32_t) dst->ne[2],
+            (const float *) dst->src[0]->data, (const int32_t *) dst->src[1]->data,
+            chonk_coprune::scale_apply_flag(dst), (float *) dst->data);
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12466,6 +12651,11 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { chonk_swap::op_id,          ggml_compute_forward_moe_route_swap },
+    { chonk_psr::op_id,           ggml_compute_forward_moe_psr        },
+    { chonk_psr::scale_op_id,     ggml_compute_forward_moe_psr_scale  },
+    { chonk_coprune::op_id,       ggml_compute_forward_moe_coprune    },
+    { chonk_coprune::scale_op_id, ggml_compute_forward_moe_coprune_scale },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

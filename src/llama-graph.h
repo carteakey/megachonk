@@ -4,6 +4,11 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "chonk/chonk-prefill.h"
+#include "chonk/cparams.h"
+#include "chonk/shexp-hoist.h"
+#include "chonk/llama-qsa-trace.h"
+#include "chonk/reap-trace.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -736,7 +741,7 @@ public:
 class llm_graph_input_mem_hybrid : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid(
-            const llama_cparams & cparams,
+            const chonk::cparams & cparams,
             std::unique_ptr<llm_graph_input_attn_kv> inp_attn,
             std::unique_ptr<llm_graph_input_rs>      inp_rs,
             const llama_memory_hybrid_context *      mctx) :
@@ -756,7 +761,7 @@ public:
     llm_graph_input_attn_kv * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs      * get_recr() const { return inp_rs.get(); }
 
-    const llama_cparams cparams;
+    const chonk::cparams cparams;
 
     const llama_memory_hybrid_context * mctx;
 };
@@ -886,10 +891,30 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+namespace chonk {
+struct Dfly21StepState;
+}
+
+// One tile of a GDP layer in the overlapped sweep. Null slots build the whole layer.
+struct llm_sweep_gdp {
+    chonk_pp::gdp_slots slots;
+    int slot = 0;
+    chonk_pp::gdp_stage stage = chonk_pp::GDP_STAGE_NONE;
+};
+
+struct llm_sweep_routes {
+    ggml_tensor * latent = nullptr;
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * weights = nullptr;
+    ggml_tensor * shared = nullptr; // output of the shared FFN, set when it runs in a stage of its own
+    bool join = false;
+    bool side = false; // that stage
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
-    llama_cparams cparams;
+    chonk::cparams cparams;
 
     llama_ubatch ubatch; // note: intentionally make a copy
 
@@ -932,12 +957,45 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    bool mtp_proxy = false;
+    const chonk::Dfly21StepState * dfly_step = nullptr;
+    bool    dfly_active        = false;
+    bool    dfly_need_probs    = false;
+    bool    dfly_sparse        = false;
+    int32_t dfly_n_draft       = 0;
+    int64_t dfly_n_kv_pad      = 0;
+    int64_t dfly_n_hist_bucket = 0;
+
+    // A non-null external residual selects a single tile. Layer -1 embeds it.
+    ggml_tensor * sweep_streams = nullptr;
+    int sweep_layer = -1;
+    uint32_t sweep_offset = 0;
+    ggml_tensor * sweep_cells = nullptr;
+    ggml_tensor * sweep_state = nullptr;
+    llm_sweep_routes routes;
+    llm_sweep_gdp sweep_gdp;
+    uint32_t sweep_first = 0; // first KV cell and stream offset of the swept sequence, see chonk_pp::sweep_cells
+    uint32_t sweep_shift = 0;
+    // Final hidden row of the last prompt token. The sweep writes it, the output graph of a full sweep starts from it.
+    ggml_tensor * sweep_last = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
         // first check the ubatch
         bool can_reuse_ubatch =
+            mtp_proxy == other.mtp_proxy &&
+            cparams.chonk_tree == other.cparams.chonk_tree &&
+            cparams.route_swap_on == other.cparams.route_swap_on &&
+            cparams.psr_on == other.cparams.psr_on &&
+            cparams.coprune_on == other.cparams.coprune_on &&
+            cparams.dfly_layers == other.cparams.dfly_layers &&
+            dfly_active        == other.dfly_active &&
+            dfly_need_probs    == other.dfly_need_probs &&
+            dfly_sparse        == other.dfly_sparse &&
+            dfly_n_draft       == other.dfly_n_draft &&
+            dfly_n_kv_pad      == other.dfly_n_kv_pad &&
+            dfly_n_hist_bucket == other.dfly_n_hist_bucket &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
@@ -1006,6 +1064,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            sweep_last    == other.sweep_last    &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1069,6 +1128,9 @@ public:
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+    ggml_tensor * t_proxy_ids   = nullptr;
+    int sweep_hc = 0; // fused hyper-connection ops of a single-sweep graph
+    ggml_tensor * t_proxy_out   = nullptr;
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
@@ -1077,6 +1139,18 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
+    // DFly2.1 target sparse selection capture & draft outputs (empty/null when inactive)
+    std::map<int32_t, ggml_tensor *> t_dfly_sel;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_probs  = nullptr;
+
+    // empty unless CHONK_QSA_TRACE_OUT is set
+    std::vector<llama_qsa_trace_layer> t_qsa_trace;
+
+    // empty unless CHONK_REAP_TRACE_PATH / --chonk-dump-reap-trace is set
+    std::vector<chonk::ReapTraceTap> t_reap_trace;
+
+    ggml_tensor * t_sampled_batch = nullptr;
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
@@ -1136,7 +1210,7 @@ struct llm_graph_context {
     const llama_model & model;
 
     const llama_hparams & hparams;
-    const llama_cparams & cparams;
+    const chonk::cparams & cparams;
     const llama_ubatch  & ubatch;
 
     const llama_prec_policy & prec_policy;
@@ -1197,11 +1271,20 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+    llm_sweep_routes sweep_routes;
+    ggml_backend_dev_t sweep_fuse_dev = nullptr; // set when the single sweep fuses hyper-connections
+    mutable bool moe_tokens_counted = false; // one accounting input per graph, even across groups
+    mutable chonk::shexp_hoist shexp_hoist;
+    mutable bool route_snapshot_done = false; // see llama_moe_cache::route_swap_begin
+    mutable std::map<int32_t, ggml_tensor *> route_snapshots; // MoE cache group -> residency before the first lookup
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // op, or null when the sweep device cannot run it and the caller has to build the original nodes
+    ggml_tensor * sweep_fused(ggml_tensor * op) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
@@ -1316,7 +1399,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             const std::function<void()> & after_lookup = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1341,7 +1425,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             const std::function<void()> & after_lookup = {}) const;
 
     //
     // inputs
@@ -1354,7 +1439,9 @@ struct llm_graph_context {
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
+    ggml_tensor * build_inp_tokens();
     ggml_tensor * build_inp_pos() const;
+    static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x);
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
@@ -1421,7 +1508,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

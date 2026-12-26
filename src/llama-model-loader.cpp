@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 
+#include "chonk/expert-store.h"
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -1080,8 +1081,13 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
             } break;
         case GGML_OP_MUL:
             {
-                ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
-                op_tensor = ggml_mul(ctx, a, w);
+                if (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 &&
+                        std::strstr(w->name, "engram_lookup_norm") != nullptr) {
+                    op_tensor = ggml_cast(ctx, w, GGML_TYPE_F32);
+                } else {
+                    ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
+                    op_tensor = ggml_mul(ctx, a, w);
+                }
             } break;
         case GGML_OP_DIV:
             {
@@ -1387,7 +1393,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
         }
 
+        static const bool pin_cpu_overrides = [] {
+            const char * env = getenv("LLAMA_MOE_PIN_EXPERTS");
+            return env != nullptr && strcmp(env, "1") == 0;
+        }();
+
         ggml_backend_buffer_type_t buft = nullptr;
+        bool cpu_override = false;
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1398,7 +1410,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
+                        cpu_override = true;
+                        if (use_mmap && !pin_cpu_overrides) {
                             static std::once_flag once;
                             std::call_once(once, [] {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
@@ -1425,8 +1438,25 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // avoid using a host buffer when using mmap
+        // LLAMA_MOE_PIN_EXPERTS=1 keeps the tensors overridden to the CPU in the host buffer: the MoE cache looks them up within the graph, the other weights stay mapped
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        bool keep_partial_pin = false;
+        if (const auto * hc = chonk::host_copy();
+                hc != nullptr && chonk::host_copy_buft() != nullptr &&
+                hc->wants_layer(tn.bid) && is_matmul_weight &&
+                chonk::host_copy_is_expert_weight(tn.str().c_str())) {
+            const bool is_cpu_or_host = ggml_backend_buft_is_host(buft) ||
+                buft_dev == nullptr ||
+                ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+            if (is_cpu_or_host) {
+                buft             = chonk::host_copy_buft();
+                buft_dev         = ggml_backend_buft_get_device(buft);
+                keep_partial_pin = true;
+            }
+        }
+        const bool no_pin_lazy = (flags & TENSOR_READ_LAZY) != 0 || tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD;
+        if ((use_mmap || no_pin_lazy) && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+                !(pin_cpu_overrides && cpu_override) && !keep_partial_pin) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1883,7 +1913,11 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        const bool pinned_host = chonk::host_copy() != nullptr &&
+            chonk::host_copy_buft() != nullptr &&
+            cur->buffer != nullptr &&
+            ggml_backend_buffer_get_type(cur->buffer) == chonk::host_copy_buft();
+        const bool from_mapping = (use_mmap && !pinned_host) || lazy.has(cur);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -1919,6 +1953,8 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
+                // a copy from the mapping reads the file one page fault at a time without this hint
+                llama_prefetch({ { data, n_size } });
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {

@@ -1606,6 +1606,15 @@ struct llama_model_deepseek2ocr : public llama_model_base {
 
 struct llama_model_glm_dsa : public llama_model_base {
     llama_model_glm_dsa(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    uint32_t loop_start = 0;
+    uint32_t loop_end   = 0;
+    uint32_t n_phys     = 0; // layers in the file, with the nextn layers
+    uint32_t n_trunk    = 0; // without them. The slots: trunk, repeated loop layers, nextn layers
+    ggml_tensor * loop_gate[2]   = {};
+    ggml_tensor * loop_gate_b[2] = {};
+
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
@@ -1752,12 +1761,16 @@ struct llama_model_nemochonk : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
-        ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+        ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp, ggml_tensor * tile = nullptr, int layer = -1);
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
+        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
+                const std::function<ggml_tensor *()> & mixer = {});
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        bool sweep_conv = false;
+        llm_sweep_gdp sweep_gdp;
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_gdp_out(ggml_tensor * out, ggml_tensor * gate, int il);
     };
 };
 

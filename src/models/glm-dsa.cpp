@@ -1,6 +1,9 @@
 #include "models.h"
 
 #include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
+
+#include <limits>
 
 // https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L26
 const std::array<uint32_t, LLAMA_MAX_LAYERS> GLM_5_2_DEFAULT_INDEXER_TYPES = {
@@ -63,9 +66,47 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
     } else {
         hparams.is_indexer_full_impl = GLM_5_2_DEFAULT_INDEXER_TYPES;
     }
-    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
+    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), arch == LLM_ARCH_GLM_LOOP);
 
-    switch (hparams.n_layer()) {
+    n_phys  = hparams.n_layer_all;
+    n_trunk = hparams.n_layer();
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        uint32_t count;
+        ml.get_key(LLM_KV_LOOP_START, loop_start);
+        ml.get_key(LLM_KV_LOOP_END,   loop_end);
+        ml.get_key(LLM_KV_LOOP_COUNT, count);
+        ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+        if (count != 2 || loop_start >= loop_end || hparams.n_layer_nextn >= n_phys || loop_end >= n_trunk ||
+                loop_end - loop_start > LLAMA_MAX_LAYERS - n_phys || !hparams.n_swa ||
+                hparams.n_swa > hparams.n_ctx_train || !hparams.is_indexer_full(0)) {
+            throw std::runtime_error("invalid GLM loop configuration");
+        }
+
+        // Append a window cache slot per repeated layer, keeping the original weight indices.
+        // The nextn layers stay the last slots, after the window slots. load_tensors moves their weights in the same way.
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+        hparams.n_layer_all += loop_end - loop_start;
+        const auto set_slot = [&](uint32_t slot, uint32_t il, bool is_swa) {
+            hparams.n_head_arr[slot]        = hparams.n_head_arr[il];
+            hparams.n_head_kv_arr[slot]     = hparams.n_head_kv_arr[il];
+            hparams.n_ff_arr[slot]          = hparams.n_ff_arr[il];
+            hparams.n_ff_exp_arr[slot]      = hparams.n_ff_exp_arr[il];
+            hparams.n_expert_used_arr[slot] = hparams.n_expert_used_arr[il];
+            hparams.is_swa_impl[slot]       = is_swa;
+            hparams.is_indexer_full_impl[slot] = false;
+        };
+        for (uint32_t i = hparams.n_layer_nextn; i-- > 0; ) {
+            set_slot(hparams.n_layer() + i, n_trunk + i, false);
+        }
+        for (uint32_t slot = n_trunk; slot < hparams.n_layer(); ++slot) {
+            const uint32_t il = loop_start + slot - n_trunk;
+            layer_reuse.push_back(il);
+            set_slot(slot, il, true);
+        }
+    }
+
+    switch (n_trunk) {
         case 78: type = LLM_TYPE_744B_A40B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
@@ -106,10 +147,18 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
 
-    for (int i = 0; i < n_layer_all; ++i) {
-        // NextN/MTP layers (i >= n_layer) are full decoder blocks used by the
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        for (int i = 0; i < 2; ++i) {
+            const auto gate = i == 0 ? LLM_TENSOR_LOOP_GATE_0 : LLM_TENSOR_LOOP_GATE_1;
+            loop_gate[i]   = create_tensor(tn(gate, "weight"), {n_embd, 1}, trunk_flags);
+            loop_gate_b[i] = create_tensor(tn(gate, "bias"),   {1}, trunk_flags);
+        }
+    }
+
+    for (int i = 0; i < (int) n_phys; ++i) {
+        // NextN/MTP layers (i >= n_trunk) are full decoder blocks used by the
         // LLM_GRAPH_TYPE_DECODER_MTP draft head; load them like qwen35moe/step35/hy_v3.
-        const int flags = (i >= n_layer) ? mtp_flags : trunk_flags;
+        const int flags = (i >= (int) n_trunk) ? mtp_flags : trunk_flags;
 
         auto & layer = layers[i];
 
@@ -130,12 +179,13 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
 
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, flags);
 
-        // DSA indexer
-        layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {hparams.indexer_head_size}, flags | TENSOR_NOT_REQUIRED);
-        layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {hparams.indexer_head_size}, flags | TENSOR_NOT_REQUIRED);
-        layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, flags | TENSOR_NOT_REQUIRED);
-        layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, hparams.indexer_head_size}, flags | TENSOR_NOT_REQUIRED);
-        layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * hparams.indexer_head_size}, flags | TENSOR_NOT_REQUIRED);
+        // GLM Loop only stores indexer weights on full layers.
+        const int indexer_flags = arch == LLM_ARCH_GLM_LOOP && hparams.is_indexer_full(i) ? flags : flags | TENSOR_NOT_REQUIRED;
+        layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {hparams.indexer_head_size}, indexer_flags);
+        layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {hparams.indexer_head_size}, indexer_flags);
+        layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, indexer_flags);
+        layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, hparams.indexer_head_size}, indexer_flags);
+        layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * hparams.indexer_head_size}, indexer_flags);
         if (i < (int) hparams.n_layer_dense_lead) {
             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, flags);
             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, flags);
@@ -163,7 +213,7 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
         }
 
         // NextN/MTP tensors - the NextN-specific wiring around the extra decoder block
-        if (i >= n_layer) {
+        if (i >= (int) n_trunk) {
             layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i), { 2 * n_embd, n_embd }, flags);
             layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM, "weight", i), { n_embd }, flags);
             layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM, "weight", i), { n_embd }, flags);
@@ -174,6 +224,14 @@ void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd }, flags | TENSOR_NOT_REQUIRED);
         }
     }
+}
+
+llama_rope_params llama_model_glm_dsa::get_rope_params(const llama_cparams & cparams, int il) const {
+    // Both passes attend to the same prefix and must use the same RoPE scaling.
+    if (il >= (int) n_trunk && il < int(n_trunk + layer_reuse.size())) {
+        il = layer_reuse[il - n_trunk];
+    }
+    return llama_model::get_rope_params(cparams, il);
 }
 
 llama_rope_params llama_model_glm_dsa::get_rope_params_indexer(const llama_cparams & cparams, int il) const {
@@ -234,14 +292,38 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
-    llm_graph_input_attn_k_dsa * inp_attn_dsa = build_attn_inp_k_dsa();
+    const auto & glm = static_cast<const llama_model_glm_dsa &>(model);
+    auto * loop_attn = glm.loop_end ? build_attn_inp_k_dsa_iswa() : nullptr;
+    auto * inp_attn_dsa = loop_attn ? loop_attn->get_dsa() : build_attn_inp_k_dsa();
+    const int start = glm.loop_start;
+    const int end   = glm.loop_end;
+    const int width = end - start;
+    std::vector<ggml_tensor *> loop_indices(width);
+    ggml_tensor * cycle_input = nullptr;
+    ggml_tensor * beta = nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    const bool extract_final_inp =
+        (size_t) n_layer < cparams.embeddings_layer_inp.size() &&
+        cparams.embeddings_layer_inp[n_layer];
 
     // Difference vs Deepseek 3.2: shared indexer layers reuse the top_k from the previous full indexer layers
     // See https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L30
     ggml_tensor * prev_top_k = nullptr;
-    for (int il = 0; il < n_layer; ++il) {
+    for (int visit = 0; visit < n_layer; ++visit) {
+        res->t_layer_inp[visit] = inpL;
+        const bool second = visit >= end && visit < end + width;
+        const int il = second ? (int) glm.n_trunk + visit - end : visit < end ? visit : visit - width;
+        if (loop_attn && (visit == start || visit == end)) {
+            const int cycle = second ? 1 : 0;
+            cycle_input = inpL;
+            // Torch rms_norm defaults to the accumulation type epsilon, including for BF16 inputs.
+            ggml_tensor * norm = ggml_rms_norm(ctx0, cycle_input, std::numeric_limits<float>::epsilon());
+            beta = build_lora_mm(glm.loop_gate[cycle], norm);
+            beta = ggml_sigmoid(ctx0, ggml_add(ctx0, beta, glm.loop_gate_b[cycle]));
+            cb(beta, "loop_beta", il);
+        }
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -259,7 +341,9 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
             ggml_tensor * top_k = nullptr;
 
             // lightning indexer
-            if (hparams.is_indexer_full(il)) {
+            if (second) {
+                top_k = loop_indices[visit - end];
+            } else if (hparams.is_indexer_full(il)) {
                 // "full" layer
                 ggml_tensor * indexer_q = build_lora_mm(model.layers[il].indexer_attn_q_b, qr);
                 cb(indexer_q, "indexer_q", il);
@@ -320,6 +404,10 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 GGML_ASSERT(prev_top_k != nullptr && "shared indexer layer must follow a previous full indexer layer");
                 top_k = prev_top_k;
                 cb(top_k, "top_k", il);
+            }
+
+            if (visit >= start && visit < end) {
+                loop_indices[visit - start] = top_k;
             }
 
             ggml_tensor * q = build_lora_mm(model.layers[il].wq_b, qr);
@@ -392,15 +480,33 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * Vcur = kv_cmpr;
                 cb(Vcur, "Vcur", il);
 
-                // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
-                cur = build_attn(inp_attn_dsa,
-                        model.layers[il].wo, NULL,
-                        Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, top_k, kq_scale, il);
+                if (second) {
+                    const auto * swa = loop_attn->get_swa();
+                    ggml_build_forward_expand(gf, Qcur);
+                    ggml_build_forward_expand(gf, swa->mctx->cpy_k(ctx0, Kcur, swa->get_k_idxs(), il));
+
+                    // One softmax over the indexed first pass and the second pass window.
+                    // A position in both banks contributes twice with different keys and values.
+                    ggml_tensor * base = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, visit - width);
+                    ggml_tensor * window = swa->mctx->get_k(ctx0, il);
+                    ggml_tensor * k = ggml_concat(ctx0, base, window, 2);
+                    ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3],
+                            k->nb[1], k->nb[2], k->nb[3], 0);
+                    ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
+                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
+                    cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
+                            model.layers[il].wv_b, 0, kq_scale, il);
+                    cur = build_lora_mm(model.layers[il].wo, cur);
+                } else {
+                    cur = build_attn(inp_attn_dsa,
+                            model.layers[il].wo, NULL,
+                            Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, top_k, kq_scale, il);
+                }
             }
         }
-        // when unmasked nextn embeddings are requested, t_h_nextn must keep all rows,
-        // so the early output masking has to be skipped (it is applied after the final norm instead)
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        // when unmasked nextn embeddings or final layer_inp are requested, keep all rows
+        // (early output masking is deferred until after the uncropped tap / final norm)
+        if (visit == n_layer - 1 && crop_before_nextn(inp_out_ids) && !extract_final_inp) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -450,6 +556,10 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         }
         cur = ggml_add(ctx0, cur, ffn_inp);
 
+        if (loop_attn && (visit + 1 == end || visit + 1 == end + width)) {
+            ggml_tensor * delta = ggml_sub(ctx0, cur, cycle_input);
+            cur = ggml_add(ctx0, cycle_input, ggml_mul(ctx0, delta, beta));
+        }
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
@@ -457,6 +567,15 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+
+    if (extract_final_inp) {
+        res->t_layer_inp[n_layer] = inpL;
+        cb(inpL, "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, inpL);
+        if (crop_before_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 

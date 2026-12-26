@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "mm.cuh"
+#include "chonk/chonk-head-rows.cuh"
 #include "mma.cuh"
 #include "mmid.cuh"
 #include "convert.cuh"
@@ -47,13 +48,13 @@ struct mmf_ids_data {
     int sis1 = 0;
 };
 
-template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+template <typename T, int rows_per_block, int cols_per_block, int nwarps, class Rows = ggml_cuda_all_rows>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst, Rows rows = {}) {
 // TODO: handle this in a consistent and simpler way after AMD MFMA support has been added
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #if defined(AMD_WMMA_AVAILABLE)
@@ -90,6 +91,10 @@ static __global__ void mul_mat_f(
     constexpr int ntB = (cols_per_block + tile_B::I - 1) / tile_B::I;
 
     const int row0 = blockIdx.x * rows_per_block;
+    const int limit = rows.limit(stride_col_dst);
+    if constexpr (!std::is_same_v<Rows, ggml_cuda_all_rows>) {
+        if (row0 >= limit) return;
+    }
 
     const int channel_dst = blockIdx.y;
     const int channel_x   = channel_dst / channel_ratio;
@@ -98,7 +103,8 @@ static __global__ void mul_mat_f(
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row;
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x;
+    if constexpr (std::is_same_v<Rows, ggml_cuda_all_rows>) x += int64_t(row0)*stride_row;
     y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
 
@@ -117,7 +123,12 @@ static __global__ void mul_mat_f(
             ggml_cuda_syncwarp();
 #pragma unroll
             for (int i = 0; i < tile_A::I; ++i) {
-                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
+                if constexpr (std::is_same_v<Rows, ggml_cuda_all_rows>) {
+                    tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row + col];
+                } else {
+                    const int r = rows(min(row0 + itA*tile_A::I + i, limit-1));
+                    tile_xy[i*tile_k_padded + threadIdx.x] = x[int64_t(r)*stride_row + col];
+                }
             }
             ggml_cuda_syncwarp();
 #pragma unroll
@@ -209,7 +220,10 @@ static __global__ void mul_mat_f(
 
 #pragma unroll
         for (int i0 = 0; i0 < (int) (sizeof(sum)/sizeof(sum[0])); ++i0) {
-            dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+            const int r = row0 + i0*warp_size + threadIdx.x;
+            if (std::is_same_v<Rows, ggml_cuda_all_rows> || r < limit) {
+                dst[j*stride_col_dst + rows(r)] = sum[i0];
+            }
         }
     }
     }

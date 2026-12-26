@@ -2,6 +2,8 @@
 
 #include "llama-kv-cache-dsa.h"
 
+#include <map>
+#include <utility>
 #include <vector>
 
 //
@@ -67,6 +69,18 @@ public:
     // llama_kv_cache_dsa_iswa specific API
     //
 
+    struct dfly_row {
+        std::vector<float> hidden;
+        std::map<int32_t, std::vector<int32_t>> picks;
+    };
+
+    static constexpr int32_t DFLY_ROWS_MAX_PER_SEQ = 32;
+
+    std::map<std::pair<llama_seq_id, llama_pos>, dfly_row> dfly_rows;
+    void discard_dfly_rows(llama_seq_id seq_id, llama_pos first);
+    void prune_dfly_rows(llama_seq_id seq_id, int32_t max_keep = DFLY_ROWS_MAX_PER_SEQ);
+    void put_dfly_row(llama_seq_id seq_id, llama_pos pos, dfly_row row);
+
     llama_kv_cache_dsa * get_dsa() const;
     llama_kv_cache     * get_swa() const;
 
@@ -122,6 +136,9 @@ public:
     const llama_kv_cache_context     * get_swa() const;
 
 private:
+    llama_kv_cache_dsa_iswa * kv = nullptr;
+    bool is_update = false;
+
     // the index of the next ubatch to process
     size_t i_next = 0;
 

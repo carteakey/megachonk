@@ -406,9 +406,12 @@ extern "C" {
 
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+        enum ggml_type type_k_idx; // data type for the QSA indexer key cache of qwen4exp, GGML_TYPE_COUNT = auto [EXPERIMENTAL]
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        float  moe_cache_bias;      // NON-EXACT: replace a missing expert by a cached one within this log-probability gap (at most 0.10), 0 = off, negative = LLAMA_CHONK_ROUTE_BIAS [EXPERIMENTAL]
+        const char * moe_cache_bias_layers; // layers that can do so, e.g. "2-" or "4-10,12", NULL = LLAMA_MOE_CACHE_BIAS_LAYERS or "2-" [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -427,6 +430,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool image_input; // the context can receive image (M-RoPE) input: keeps the legacy QSA index layout, see CHONK_QSA_COMPACT [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

@@ -82,6 +82,9 @@ public:
     // end the start_loop routine
     void terminate();
 
+    // Main loop only, before the first prefill. Returns true on termination.
+    bool coalesce_completions(int ms, size_t vacancies);
+
     /**
      * Main loop consists of these steps:
      * - Wait until a new task arrives

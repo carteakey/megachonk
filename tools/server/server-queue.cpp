@@ -22,7 +22,7 @@
 //
 
 static bool task_resets_idle_timer(server_task_type type) {
-    return type != SERVER_TASK_TYPE_METRICS;
+    return type != SERVER_TASK_TYPE_METRICS && type != SERVER_TASK_TYPE_CHONK_STATS;
 }
 
 int server_queue::post(server_task && task, bool front) {
@@ -138,6 +138,18 @@ void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
     condition_tasks.notify_all();
+}
+
+bool server_queue::coalesce_completions(int ms, size_t vacancies) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    condition_tasks.wait_for(lock, std::chrono::milliseconds(ms), [&]() {
+        return !running || queue_tasks.size() >= vacancies ||
+            std::any_of(queue_tasks.begin(), queue_tasks.end(), [](const server_task & task) {
+                return task.type != SERVER_TASK_TYPE_COMPLETION;
+            });
+    });
+    lock.unlock();
+    return process_new_tasks(false);
 }
 
 bool server_queue::process_new_tasks(bool is_yielding) {

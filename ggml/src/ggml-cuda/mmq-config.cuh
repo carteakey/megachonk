@@ -92,6 +92,11 @@ struct ggml_cuda_mmq_config {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         return 16;
 #else
+#if __CUDA_ARCH__ == 1200 && (defined(GGML_CUDA_GENERIC_SM120) || defined(BLACKWELL_MMA_AVAILABLE))
+        // Use one A fragment group per warp on register-heavy IQ tiles.
+        if ((type == GGML_TYPE_IQ2_S && (fallback ? J == 128 : J >= 64)) ||
+            (type == GGML_TYPE_IQ3_XXS && !fallback && J >= 112)) return 16;
+#endif
         return J >= 48 && J % 16 == 0 ? 32 : 16;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
@@ -396,3 +401,6 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+
+// After the config, and before mmq.cuh includes mmq-vec-dot.cuh
+#include "chonk/mmq-vec-dot.cuh"

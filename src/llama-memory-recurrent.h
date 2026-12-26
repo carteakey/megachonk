@@ -75,6 +75,14 @@ public:
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
     uint32_t n_rs_seq = 0;
 
+    // Compact GDP only. Rows 1..C are checkpoints, row zero is always live.
+    using recover_fn = void (*)(ggml_backend_dev_t, int, ggml_tensor **, ggml_tensor **,
+                                ggml_tensor **, ggml_tensor **, int, int, int);
+    recover_fn recover = nullptr;
+    ggml_backend_dev_t sparse_dev = nullptr;
+    int stride = 0;
+    std::vector<ggml_tensor *> conv_log, update_log;
+
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
@@ -194,6 +202,9 @@ public:
     uint32_t get_size() const;
     bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
+    int checkpoint_stride() const { return mem->stride; }
+    ggml_tensor * conv_history(int il) const { return mem->conv_log.at(il); }
+    ggml_tensor * updates(int il) const { return mem->update_log.at(il); }
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;

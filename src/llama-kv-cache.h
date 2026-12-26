@@ -263,6 +263,10 @@ public:
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
 
+    // true if the cache holds >= 1 active cell for the single ubatch sequence in [0, n_kv) and
+    // every active cell + ubatch token has strictly distinct 1D temporal positions (ext.x == ext.y == pos)
+    bool has_strict_1d_pos(const llama_ubatch & ubatch, uint32_t n_kv) const;
+
     // for every token of the ubatch, the ids of the n tokens that precede it in its sequence
     // example for M-RoPE image case: tokens A B X X X C, where X is a 3-token image at pos 2 spanning positions 2..4:
     //   tok: A B X X X C
@@ -472,6 +476,9 @@ public:
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    // see llama_kv_cache::has_strict_1d_pos()
+    bool has_strict_1d_pos(const llama_ubatch & ubatch) const;
 
 private:
     llama_memory_status status;

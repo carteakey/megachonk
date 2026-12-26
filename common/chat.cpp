@@ -242,6 +242,14 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
     return jmsg;
 }
 
+void common_chat_msg::append(const common_chat_msg_diff & diff) {
+    reasoning_content += diff.reasoning_content_delta;
+    content           += diff.content_delta;
+    if (diff.tool_call_index != std::string::npos) {
+        tool_calls.at(diff.tool_call_index).arguments += diff.tool_call_delta.arguments;
+    }
+}
+
 std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const common_chat_msg & msg_prv,
                                                                       const common_chat_msg & msg_new) {
     std::vector<common_chat_msg_diff> diffs;
@@ -2063,14 +2071,27 @@ common_chat_msg common_chat_parse(const common_chat_input &         input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
+static const common_peg_arena & chat_parser_or_content_only(const common_peg_arena & parser) {
+    static const common_peg_arena content_only =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return parser.empty() ? content_only : parser;
+}
+
+static std::unique_ptr<common_chat_peg_mapper> make_chat_mapper(common_chat_format format, common_chat_msg & msg) {
+    if (format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+        return std::make_unique<common_chat_peg_gemma4_mapper>(msg);
+    }
+    if (format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
+        return std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
+    }
+    return std::make_unique<common_chat_peg_mapper>(msg);
+}
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
                                       const common_chat_parser_params & params) {
-    // both branches must be lvalues, a temporary here would copy the arena on every call
-    static const common_peg_arena content_only =
-        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
-    const common_peg_arena & parser = src_parser.empty() ? content_only : src_parser;
+    const common_peg_arena & parser = chat_parser_or_content_only(src_parser);
 
     if (src_parser.empty()) {
         LOG_DBG("No parser definition detected, assuming pure content parser.");
@@ -2099,15 +2120,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             // Try to extract any partial results from what was successfully parsed
             common_chat_msg msg;
             msg.role = "assistant";
-            std::unique_ptr<common_chat_peg_mapper> mapper;
-            if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
-                mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
-            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
-                mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-            } else {
-                mapper = std::make_unique<common_chat_peg_mapper>(msg);
-            }
-            mapper->from_ast(ctx.ast, result);
+            make_chat_mapper(params.format, msg)->from_ast(ctx.ast, result);
 
             if (ctx.is_debug()) {
                 fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
@@ -2123,15 +2136,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     common_chat_msg msg;
     msg.role = "assistant";
 
-    std::unique_ptr<common_chat_peg_mapper> mapper;
-    if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
-        mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
-    } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
-        mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-    } else {
-        mapper = std::make_unique<common_chat_peg_mapper>(msg);
-    }
-    mapper->from_ast(ctx.ast, result);
+    make_chat_mapper(params.format, msg)->from_ast(ctx.ast, result);
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
@@ -2143,6 +2148,24 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
     return msg;
 }
+
+struct common_chat_stream {
+    common_peg_parse_context  ctx;
+    common_peg_incremental    inc;
+    common_chat_peg_open_text open;
+
+    explicit common_chat_stream(const common_chat_input & generation_prompt)
+        : ctx(generation_prompt.text, generation_prompt.tokens, COMMON_PEG_PARSE_FLAG_LENIENT) {}
+
+    void append(const common_chat_input & chunk) {
+        const char * data = ctx.input.data();
+        ctx.tokens.insert(ctx.tokens.end(), chunk.tokens.begin(), chunk.tokens.end());
+        ctx.input += chunk.text;
+        if (ctx.input.data() != data) {
+            ctx.ast.rebase(ctx.input);
+        }
+    }
+};
 
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
@@ -2161,6 +2184,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
     media_marker_text      = params.media_marker;
+    incremental            = params.incremental && !params.debug;
 
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
@@ -2195,6 +2219,13 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     }
 }
 
+common_chat_session::common_chat_session(common_chat_format format, common_peg_arena parser, bool incremental)
+    : incremental(incremental) {
+    result.role          = "assistant";
+    parser_params.format = format;
+    parser_params.parser = std::move(parser);
+}
+
 void common_chat_session::apply_sampling(common_params_sampling & sampling) const {
     if (!templated) {
         return;
@@ -2211,9 +2242,63 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
+// Same outcome as common_chat_parse() on the whole input. Returns false with msg() unchanged when that has to decide
+bool common_chat_session::feed_incremental(const common_chat_input & chunk) {
+    const auto & parser = chat_parser_or_content_only(parser_params.parser);
+
+    if (!stream.ptr) {
+        stream.ptr = std::make_shared<common_chat_stream>(parser_params.generation_prompt);
+        stream.ptr->append(input);
+    } else {
+        stream.ptr->append(chunk);
+    }
+    auto & ctx  = stream.ptr->ctx;
+    auto & inc  = stream.ptr->inc;
+    auto & open = stream.ptr->open;
+
+    // Inside a long text, only scan what is new
+    size_t end = 0;
+    if (open.kind != common_chat_peg_open_text::NONE && parser.extend_incremental(ctx, inc, end) && end >= open.end) {
+        last_append = open.extend(ctx.input, end, result);
+        result.append(*last_append);
+        return true;
+    }
+    open = {};
+
+    // Otherwise parse again from the checkpoints and map the whole tree
+    const auto parsed = parser.parse_incremental(ctx, inc);
+    if (parsed.fail() && parsed.end == 0) {
+        return false;
+    }
+
+    common_chat_msg msg;
+    msg.role = "assistant";
+    const auto mapper = make_chat_mapper(parser_params.format, msg);
+    mapper->from_ast(ctx.ast, parsed);
+    if (!msg.empty()) {
+        open   = mapper->open_text(ctx.ast, parsed);
+        result = std::move(msg);
+    }
+    return true;
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
+    last_append.reset();
+    if (incremental) {
+        try {
+            if (feed_incremental(chunk)) {
+                return result;
+            }
+        } catch (const std::exception & e) {
+            LOG_DBG("%s: %s\n", __func__, e.what());
+        }
+        // The full parse below decides about the error, and about everything that follows
+        incremental = false;
+        stream      = {};
+        last_append.reset();
+    }
     auto msg = common_chat_parse(input, true, parser_params);
     if (!msg.empty()) {
         result = std::move(msg);
@@ -2225,6 +2310,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
+    last_append.reset();
     auto msg = common_chat_parse(input, false, parser_params);
     if (!msg.empty()) {
         result = std::move(msg);

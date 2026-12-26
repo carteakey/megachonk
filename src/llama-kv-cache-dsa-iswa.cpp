@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 
 //
 // llama_kv_cache_dsa_iswa
@@ -75,7 +76,53 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
 }
 
+void llama_kv_cache_dsa_iswa::discard_dfly_rows(llama_seq_id seq_id, llama_pos first) {
+    if (dfly_rows.empty()) {
+        return;
+    }
+    if (seq_id >= 0) {
+        dfly_rows.erase(dfly_rows.lower_bound({seq_id, first}), dfly_rows.upper_bound({seq_id, INT32_MAX}));
+    } else {
+        for (auto it = dfly_rows.begin(); it != dfly_rows.end(); ) {
+            if (it->first.second >= first) {
+                it = dfly_rows.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+void llama_kv_cache_dsa_iswa::prune_dfly_rows(llama_seq_id seq_id, int32_t max_keep) {
+    if (dfly_rows.empty() || seq_id < 0) {
+        return;
+    }
+    auto begin = dfly_rows.lower_bound({seq_id, INT32_MIN});
+    auto end   = dfly_rows.upper_bound({seq_id, INT32_MAX});
+    if (begin == end) {
+        return;
+    }
+    if (max_keep <= 0) {
+        dfly_rows.erase(begin, end);
+        return;
+    }
+    const llama_pos max_pos = std::prev(end)->first.second;
+    const int64_t cutoff64 = (int64_t) max_pos - (int64_t) (max_keep - 1);
+    if (cutoff64 > (int64_t) INT32_MIN) {
+        auto cutoff_it = dfly_rows.lower_bound({seq_id, (llama_pos) cutoff64});
+        if (cutoff_it != begin) {
+            dfly_rows.erase(begin, cutoff_it);
+        }
+    }
+}
+
+void llama_kv_cache_dsa_iswa::put_dfly_row(llama_seq_id seq_id, llama_pos pos, dfly_row row) {
+    dfly_rows[{seq_id, pos}] = std::move(row);
+    prune_dfly_rows(seq_id);
+}
+
 void llama_kv_cache_dsa_iswa::clear(bool data) {
+    dfly_rows.clear();
     kv_dsa->clear(data);
     kv_swa->clear(data);
 }
@@ -83,6 +130,7 @@ void llama_kv_cache_dsa_iswa::clear(bool data) {
 bool llama_kv_cache_dsa_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 
+    discard_dfly_rows(seq_id, p0);
     res = res & kv_dsa->seq_rm(seq_id, p0, p1);
     res = res & kv_swa->seq_rm(seq_id, p0, p1);
 
@@ -90,21 +138,28 @@ bool llama_kv_cache_dsa_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_kv_cache_dsa_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    discard_dfly_rows(seq_id_dst, 0);
     kv_dsa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
 void llama_kv_cache_dsa_iswa::seq_keep(llama_seq_id seq_id) {
+    if (!dfly_rows.empty()) {
+        dfly_rows.erase(dfly_rows.begin(), dfly_rows.lower_bound({seq_id, 0}));
+        dfly_rows.erase(dfly_rows.upper_bound({seq_id, INT32_MAX}), dfly_rows.end());
+    }
     kv_dsa->seq_keep(seq_id);
     kv_swa->seq_keep(seq_id);
 }
 
 void llama_kv_cache_dsa_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    dfly_rows.clear();
     kv_dsa->seq_add(seq_id, p0, p1, shift);
     kv_swa->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_kv_cache_dsa_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    dfly_rows.clear();
     kv_dsa->seq_div(seq_id, p0, p1, d);
     kv_swa->seq_div(seq_id, p0, p1, d);
 }
@@ -239,6 +294,7 @@ void llama_kv_cache_dsa_iswa::state_write(llama_io_write_i & io, llama_seq_id se
 }
 
 void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    discard_dfly_rows(seq_id, 0);
     kv_dsa->state_read(io, seq_id, flags);
     kv_swa->state_read(io, seq_id, flags);
 }
@@ -259,6 +315,7 @@ llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(llama_memory_st
 
 llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
         llama_kv_cache_dsa_iswa * kv) :
+    kv(kv),
     ctx_dsa(kv->get_dsa()->init_full()),
     ctx_swa(kv->get_swa()->init_full()),
     status(llama_memory_status_combine(ctx_dsa->get_status(), ctx_swa->get_status())) {
@@ -268,6 +325,8 @@ llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
         llama_kv_cache_dsa_iswa * kv,
         llama_context * lctx,
         bool optimize) :
+    kv(kv),
+    is_update(true),
     ctx_dsa(kv->get_dsa()->init_update(lctx, optimize)),
     ctx_swa(kv->get_swa()->init_update(lctx, optimize)),
     status(llama_memory_status_combine(ctx_dsa->get_status(), ctx_swa->get_status())) {
@@ -279,6 +338,7 @@ llama_kv_cache_dsa_iswa_context::llama_kv_cache_dsa_iswa_context(
         slot_info_vec_t sinfos_lid,
         slot_info_vec_t sinfos_swa,
         std::vector<llama_ubatch> ubatches) :
+    kv(kv),
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_dsa(new llama_kv_cache_dsa_context(kv->get_dsa(), std::move(sinfos_mla), std::move(sinfos_lid), this->ubatches)),
@@ -306,8 +366,14 @@ bool llama_kv_cache_dsa_iswa_context::apply() {
 
     bool res = true;
 
+    const bool dsa_updated = is_update && ctx_dsa && ctx_dsa->get_status() == LLAMA_MEMORY_STATUS_SUCCESS;
+
     res = res & ctx_dsa->apply();
     res = res & ctx_swa->apply();
+
+    if (dsa_updated && kv) {
+        kv->dfly_rows.clear();
+    }
 
     return res;
 }

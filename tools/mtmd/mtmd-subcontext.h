@@ -64,6 +64,12 @@ struct mtmd_backends {
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
 
+    // (re)create the scheduler; the old one and its compute buffers are freed
+    void reset_sched();
+    int max_nodes = 0;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
     mtmd_backends(const mtmd_backends &) = delete;
